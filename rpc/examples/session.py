@@ -40,6 +40,11 @@ try:
         print(rpc("registers.read", core=0, group=0, name="PC"))
     finally:
         rpc("breakpoints.remove", id=breakpoint["id"])
+    # Mock lifecycle only: the mock does not execute this RET instruction.
+    print(rpc("payload.call", core=0, address="0x70100000", input="0090",
+              entry_offset=0, scratch={"address": "0x70004000", "length": 4096},
+              arguments={"D4": 123}, result_registers=["D2"],
+              timeout_ms=100, resume_after=False))
     print(rpc("session.exclusive", halt_cores=[0], operations=[
         {"method": "registers.read", "params": {"core": 0, "group": 0, "name": "PC"}},
         {"method": "memory.read", "params": {"core": 0, "address": "0xD0000000", "length": 4}},

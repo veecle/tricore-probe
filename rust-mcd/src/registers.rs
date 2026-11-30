@@ -23,6 +23,10 @@ pub struct RegisterGroups<'a> {
 }
 
 impl<'a> RegisterGroups<'a> {
+    pub fn group_count(&self) -> usize {
+        self.register_groups.len()
+    }
+
     pub(crate) fn from_core(core: &'a Core<'a>) -> anyhow::Result<Self> {
         let mut number_of_groups = 0;
 

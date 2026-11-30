@@ -509,3 +509,40 @@ async fn flash_job_detaches_excludes_target_operations_and_requires_reattach() {
         -32006
     );
 }
+
+#[tokio::test]
+async fn payload_call_mock_restores_context_and_rejects_invalid_input() {
+    let server = Server::new();
+    server
+        .call("session.attach", json!({"device":"mock"}))
+        .await;
+    server
+        .call(
+            "registers.write",
+            json!({"core":0,"group":0,"name":"PC","value":4096}),
+        )
+        .await;
+    server.call("core.resume", json!({"core":0})).await;
+    let p = json!({"core":0,"address":"0x70100000","input":"0090","entry_offset":0,"scratch":{"address":"0x70004000","length":4096},"arguments":{"D4":123},"result_registers":["D2"],"timeout_ms":100,"resume_after":true});
+    let result = server.call("payload.call", p.clone()).await;
+    assert_eq!(result["result"]["completed"], true, "{result}");
+    assert_eq!(result["result"]["mock"], true);
+    assert_eq!(result["result"]["original_pc"], 4096);
+    assert_eq!(result["result"]["resumed"], true);
+    assert_eq!(
+        server
+            .call("registers.read", json!({"core":0,"group":0,"name":"PC"}))
+            .await["result"]["value"],
+        4096
+    );
+    let mut invalid = p;
+    invalid["address"] = json!("0xa0000000");
+    assert_eq!(
+        server.call("payload.call", invalid).await["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        server.call("core.state", json!({"core":0})).await["result"]["state"],
+        "running"
+    );
+}

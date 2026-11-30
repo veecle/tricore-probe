@@ -8,6 +8,12 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub trait Backend {
+    fn register_group(&mut self, _core: usize, _name: &str) -> anyhow::Result<usize> {
+        Ok(0)
+    }
+    // Only the deterministic mock uses this hook; hardware executes the actual instructions.
+    fn arm_mock_payload(&mut self, _completion: u32) {}
+
     fn execute(&mut self, command: &Command) -> anyhow::Result<Value>;
     fn detach(&mut self) -> anyhow::Result<()>;
 }
@@ -30,6 +36,18 @@ impl Hardware<'_> {
     }
 }
 impl Backend for Hardware<'_> {
+    fn register_group(&mut self, core: usize, name: &str) -> anyhow::Result<usize> {
+        let groups = self.core(core)?.register_groups()?;
+        let mut found = None;
+        for index in 0..groups.group_count() {
+            if groups.get_group(index)?.register(name).is_some() {
+                anyhow::ensure!(found.is_none(), "Ambiguous register {name}");
+                found = Some(index);
+            }
+        }
+        found.with_context(|| format!("Required register {name} is unavailable"))
+    }
+
     fn execute(&mut self, command: &Command) -> anyhow::Result<Value> {
         match command {
             Command::Spaces(p) => {
@@ -139,6 +157,7 @@ pub struct Mock {
     breakpoints: BTreeMap<u64, u64>,
     next_id: u64,
     running: bool,
+    payload_completion: Option<u32>,
 }
 impl Mock {
     fn core(index: usize) -> anyhow::Result<()> {
@@ -147,13 +166,16 @@ impl Mock {
     }
     fn register(group: usize, name: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
-            group == 0 && matches!(name, "PC" | "D0" | "D1" | "A0" | "PSW"),
+            group == 0 && crate::payload::register_names().iter().any(|n| n == name),
             "Unknown register or group"
         );
         Ok(())
     }
 }
 impl Backend for Mock {
+    fn arm_mock_payload(&mut self, completion: u32) {
+        self.payload_completion = Some(completion);
+    }
     fn execute(&mut self, command: &Command) -> anyhow::Result<Value> {
         match command {
             Command::Spaces(p) => {
@@ -178,6 +200,10 @@ impl Backend for Mock {
             Command::Resume(p) => {
                 Self::core(p.core)?;
                 self.running = true;
+                if let Some(completion) = self.payload_completion.take() {
+                    self.registers.insert("PC".into(), completion);
+                    self.running = false;
+                }
             }
             Command::Step(p) => {
                 Self::core(p.core)?;

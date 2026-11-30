@@ -2,6 +2,7 @@ mod backend;
 pub mod child;
 pub mod flash;
 mod ipc;
+pub mod payload;
 pub mod protocol;
 mod worker;
 pub use worker::{Worker, WorkerConfig};

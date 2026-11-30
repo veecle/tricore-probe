@@ -192,6 +192,11 @@ impl Supervisor {
                 }
             }
         }
+        if let Command::Payload(p) = &command {
+            if self.config.timeout < Duration::from_millis(p.timeout_ms + 10_000) {
+                return Err(RpcError::params("worker-timeout-ms must allow payload timeout_ms plus 10000 ms for setup/restoration"));
+            }
+        }
         // Discovery after loss is allowed, but cannot implicitly recover the old session.
         if self.lost
             && !matches!(
