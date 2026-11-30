@@ -59,9 +59,22 @@ impl Backend for Hardware<'_> {
                 )
             }
             Command::State(p) => {
-                return Ok(
-                    json!({"state":format!("{:?}",self.core(p.core)?.query_state()?.state).to_lowercase()}),
-                )
+                let state = self.core(p.core)?.query_state()?;
+                return Ok(json!({
+                    "state": format!("{:?}", state.state).to_lowercase(),
+                    "stop_reason": state.stop_reason,
+                    "info": state.info,
+                    "hardware_thread_id": state.hw_thread_id,
+                    "mcd_trigger_id": state.trigger_id,
+                    "events": {
+                        "stopped": state.events.stopped,
+                        "trigger_changed": state.events.trigger_changed,
+                        "memory_changed": state.events.memory_change,
+                        "register_changed": state.events.register_changed,
+                        "trace_changed": state.events.trace_changed,
+                        "channel_pending": state.events.chl_pending
+                    }
+                }));
             }
             Command::Halt(p) => self.core(p.core)?.stop(false)?,
             Command::Resume(p) => self.core(p.core)?.run()?,

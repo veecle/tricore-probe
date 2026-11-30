@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    ffi::{c_void, CStr},
+    ffi::c_void,
     ptr::NonNull,
 };
 
@@ -442,10 +442,10 @@ impl Trigger<'_> {
 pub struct CoreInfo {
     pub state: CoreState,
     pub events: CoreEvents,
-    hw_thread_id: u32,
-    trigger_id: u32,
-    stop_reason: String,
-    info: String,
+    pub hw_thread_id: u32,
+    pub trigger_id: u32,
+    pub stop_reason: String,
+    pub info: String,
 }
 
 #[derive(Debug)]
@@ -500,14 +500,20 @@ impl From<mcd_core_state_et> for CoreState {
 
 impl From<mcd_core_state_st> for CoreInfo {
     fn from(value: mcd_core_state_st) -> Self {
-        let stop_reason = unsafe { CStr::from_ptr(&value.stop_str[0] as *const i8) }
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let info = unsafe { CStr::from_ptr(&value.info_str[0] as *const i8) }
-            .to_str()
-            .unwrap()
-            .to_owned();
+        let stop_bytes: Vec<u8> = value
+            .stop_str
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        let info_bytes: Vec<u8> = value
+            .info_str
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        let stop_reason = String::from_utf8_lossy(&stop_bytes).into_owned();
+        let info = String::from_utf8_lossy(&info_bytes).into_owned();
         CoreInfo {
             state: value.state.into(),
             events: value.event.into(),
@@ -516,6 +522,31 @@ impl From<mcd_core_state_st> for CoreInfo {
             stop_reason,
             info,
         }
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_stop_details_with_bounded_vendor_text() {
+        let mut raw = mcd_core_state_st {
+            state: MCD_CORE_STATE_DEBUG as u32,
+            trig_id: 42,
+            hw_thread_id: 1,
+            event: MCD_CORE_EVENT_STOPPED as u32,
+            ..Default::default()
+        };
+        raw.stop_str[0] = b'B' as _;
+        raw.info_str.fill(-1);
+        let state = CoreInfo::from(raw);
+        assert_eq!(state.state, CoreState::Debug);
+        assert_eq!(state.trigger_id, 42);
+        assert_eq!(state.hw_thread_id, 1);
+        assert!(state.events.stopped);
+        assert_eq!(state.stop_reason, "B");
+        assert!(state.info.contains('\u{fffd}'));
     }
 }
 

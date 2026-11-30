@@ -137,6 +137,13 @@ Register access preserves MCD address-space metadata and supports 32-bit registe
 Breakpoints request hardware resources; `size` is the MCD address range (use 1
 for a single instruction address). IDs become invalid on detach or session loss.
 
+On hardware, `core.state` also returns `stop_reason`, `info`, `hardware_thread_id`,
+`mcd_trigger_id`, and the MCD event flags in `events`. These are driver-reported
+details, not an inferred stop cause. `mcd_trigger_id` is the native driver ID,
+not the session-local ID returned by `breakpoints.add`. A `debug` state alone
+does not establish that a particular breakpoint fired. The mock returns only
+`state` and does not simulate hardware stop causes.
+
 ## Exclusive operations
 
 An ordinary JSON-RPC batch executes in array order but permits other clients to
