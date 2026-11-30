@@ -1,4 +1,4 @@
-use std::{ffi::CStr, fmt::Display};
+use std::fmt::Display;
 
 use anyhow::Context;
 
@@ -38,18 +38,25 @@ impl<R> McdError<R> for Result<R, McdReturnError> {
     }
 }
 
-/// Behaves like [get_error], but it will panic if the library does not report
-/// an error.
+/// Obtains details for a failed operation, even if the library supplies none.
 pub fn expect_error(core: Option<&'_ Core<'_>>) -> Error {
-    get_error(core).expect("expected error, but library reported none")
+    get_error(core).unwrap_or_else(Error::missing_details)
 }
 
 #[derive(Debug)]
 pub struct Error {
     inner: mcd_error_info_st,
+    missing_details: bool,
 }
 
 impl Error {
+    fn missing_details() -> Self {
+        Self {
+            inner: mcd_error_info_st::default(),
+            missing_details: true,
+        }
+    }
+
     pub fn error_code(&self) -> McdErrorCode {
         McdErrorCode::from_code(self.inner.error_code)
     }
@@ -63,16 +70,22 @@ impl std::error::Error for Error {}
 
 impl Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // SAFETY:
-        // u8 and i8 share the same memory layout, so slices can be transmuted safely.
-        let error_string = unsafe { std::mem::transmute::<&[i8], &[u8]>(&self.inner.error_str) };
-        let info = CStr::from_bytes_until_nul(error_string)
-            .unwrap()
-            .to_str()
-            .unwrap();
+        if self.missing_details {
+            return f.write_str("MCD operation failed, but the library supplied no error details");
+        }
+        // Vendor text may be non-UTF-8 or fill the entire fixed-size buffer.
+        let bytes: Vec<u8> = self
+            .inner
+            .error_str
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        let info = String::from_utf8_lossy(&bytes);
 
         f.write_fmt(format_args!(
-            "{info}, error_code = {:?}, event_code = {:?}",
+            "{info}, return_status = {}, error_code = {:?}, event_code = {:?}",
+            self.inner.return_status,
             self.error_code(),
             self.event_error_code()
         ))
@@ -81,29 +94,84 @@ impl Display for Error {
 
 impl From<mcd_error_info_st> for Error {
     fn from(inner: mcd_error_info_st) -> Self {
-        Error { inner }
+        Error {
+            inner,
+            missing_details: false,
+        }
     }
 }
 
 /// Rusty enumeration representing [crate::mcd_bindings::mcd_error_event_et].
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum EventError {
+    /// No additional error event; the operation can still have an error code.
+    None,
     /// Corresponds to [crate::mcd_bindings::MCD_ERR_EVT_RESET].
     Reset,
     /// Corresponds to [crate::mcd_bindings::MCD_ERR_EVT_PWRDN].
     PowerDown,
     /// Corresponds to [crate::mcd_bindings::MCD_ERR_EVT_HWFAILURE].
     HardwareFailure,
+    /// Combined event flags or vendor-specific event bits, preserved verbatim.
+    Other(u32),
 }
 
 impl EventError {
     fn from_library_code(code: u32) -> EventError {
         match code as i32 {
+            crate::mcd_bindings::MCD_ERR_EVT_NONE => Self::None,
             crate::mcd_bindings::MCD_ERR_EVT_RESET => Self::Reset,
             crate::mcd_bindings::MCD_ERR_EVT_PWRDN => Self::PowerDown,
             crate::mcd_bindings::MCD_ERR_EVT_HWFAILURE => Self::HardwareFailure,
-            _ => panic!("Unsupported library event error code {:x}", code),
+            _ => Self::Other(code),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_without_event_is_reported_not_panicked() {
+        let error = Error::from(mcd_error_info_st {
+            return_status: 3,
+            error_code: 8448,
+            error_events: 0,
+            ..Default::default()
+        });
+        let message = error.to_string();
+        assert!(message.contains("McdErrTxlistRead"));
+        assert!(message.contains("event_code = None"));
+        assert!(message.contains("return_status = 3"));
+    }
+
+    #[test]
+    fn combined_and_vendor_events_are_preserved() {
+        for code in [3, 7, 0x10000, u32::MAX] {
+            assert_eq!(EventError::from_library_code(code), EventError::Other(code));
+            assert!(!Error::from(mcd_error_info_st {
+                error_events: code,
+                ..Default::default()
+            })
+            .to_string()
+            .is_empty());
+        }
+        assert_eq!(EventError::from_library_code(1), EventError::Reset);
+    }
+
+    #[test]
+    fn malformed_vendor_text_is_bounded_and_lossy() {
+        let mut info = mcd_error_info_st::default();
+        info.error_str.fill(-1);
+        assert!(Error::from(info).to_string().contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn absent_details_still_explain_the_failure() {
+        assert!(Error::missing_details()
+            .to_string()
+            .contains("supplied no error details"));
     }
 }
 
