@@ -24,7 +24,7 @@ fn main() {
 
         // When building on windows, all the header file should be in the path
         // already
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "linux"))]
         const CLANG_ARGS: [&str; 0] = [];
 
         println!("cargo:rerun-if-changed=mcd_demo_basic_120412/src/mcd_api.h");

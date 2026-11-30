@@ -45,6 +45,10 @@ impl Debug for ResetClass<'_> {
 
 impl<'a> ResetClass<'a> {
     /// Returns the MCD internal representation of this reset class.
+    pub fn index(&self) -> u8 {
+        self.bit_set
+    }
+
     pub(crate) fn as_vector(&self) -> u32 {
         1u32 << self.bit_set
     }

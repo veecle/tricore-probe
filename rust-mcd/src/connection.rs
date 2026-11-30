@@ -45,6 +45,20 @@ pub struct ServerInfo {
 
 impl ServerInfo {
     /// Creates a connection to the server.
+    /// Enumerates systems, devices and cores without opening core handles.
+    /// The library must be initialized before this call; discovery closes it on return.
+    pub fn targets(&self) -> anyhow::Result<Vec<crate::discovery::TargetInfo>> {
+        System::discover(self)
+    }
+
+    pub fn connect_selected(
+        &self,
+        system: Option<usize>,
+        device: Option<usize>,
+    ) -> anyhow::Result<System> {
+        System::connect_selected(self, system, device)
+    }
+
     pub fn connect(&self) -> anyhow::Result<System> {
         System::connect(self)
     }

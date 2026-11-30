@@ -8,9 +8,8 @@ jobs:
       RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.81.0
           targets: x86_64-pc-windows-msvc
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
@@ -25,9 +24,8 @@ jobs:
       RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.81.0
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:

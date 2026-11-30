@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{c_void, CStr},
     ptr::NonNull,
 };
@@ -13,12 +13,12 @@ use crate::{
     error::expect_error,
     mcd_bindings::{
         mcd_core_con_info_st, mcd_core_event_et, mcd_core_st, mcd_core_state_et, mcd_core_state_st,
-        mcd_trig_set_state_st, mcd_trig_simple_core_st, mcd_trig_state_st, mcd_tx_st,
-        mcd_txlist_st, MCD_CORE_EVENT_CHL_PENDING, MCD_CORE_EVENT_MEMORY_CHANGE,
-        MCD_CORE_EVENT_REGISTER_CHANGE, MCD_CORE_EVENT_STOPPED, MCD_CORE_EVENT_TRACE_CHANGE,
-        MCD_CORE_EVENT_TRIGGER_CHANGE, MCD_CORE_STATE_CUSTOM_HI, MCD_CORE_STATE_CUSTOM_LO,
-        MCD_CORE_STATE_DEBUG, MCD_CORE_STATE_HALTED, MCD_CORE_STATE_RUNNING,
-        MCD_CORE_STATE_UNKNOWN, MCD_CORE_STEP_TYPE_INSTR, TRUE,
+        mcd_trig_set_state_st, mcd_trig_simple_core_st, mcd_trig_state_st, mcd_txlist_st,
+        MCD_CORE_EVENT_CHL_PENDING, MCD_CORE_EVENT_MEMORY_CHANGE, MCD_CORE_EVENT_REGISTER_CHANGE,
+        MCD_CORE_EVENT_STOPPED, MCD_CORE_EVENT_TRACE_CHANGE, MCD_CORE_EVENT_TRIGGER_CHANGE,
+        MCD_CORE_STATE_CUSTOM_HI, MCD_CORE_STATE_CUSTOM_LO, MCD_CORE_STATE_DEBUG,
+        MCD_CORE_STATE_HALTED, MCD_CORE_STATE_RUNNING, MCD_CORE_STATE_UNKNOWN,
+        MCD_CORE_STEP_TYPE_INSTR, TRUE,
     },
     transaction::{create_transaction, Type},
 };
@@ -28,6 +28,8 @@ pub struct Core<'a> {
     pub core: NonNull<mcd_core_st>,
     _core_connection: &'a mcd_core_con_info_st,
     payload_size: Cell<Option<u32>>,
+    memory_regions: RefCell<Option<Vec<crate::memory::Region>>>,
+    closed: bool,
 }
 
 impl<'a> Core<'a> {
@@ -36,10 +38,27 @@ impl<'a> Core<'a> {
             core,
             _core_connection: core_connection,
             payload_size: Cell::new(None),
+            memory_regions: RefCell::new(None),
+            closed: false,
         }
     }
 
+    /// Closes once and reports cleanup errors. The handle is never reused after close.
+    pub fn close(mut self) -> anyhow::Result<()> {
+        self.close_inner()
+    }
+    fn close_inner(&mut self) -> anyhow::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        let rc = unsafe { MCD_LIB.mcd_close_core_f(self.core.as_ptr()) };
+        anyhow::ensure!(rc == 0, "MCD core close failed: {rc}");
+        Ok(())
+    }
+
     pub fn reset(&self, reset_type: ResetClass, halt_after_reset: bool) -> anyhow::Result<()> {
+        self.memory_regions.borrow_mut().take();
         let reset_vector = reset_type.as_vector();
         let rst_and_halt = if halt_after_reset { 1 } else { 0 };
         let result = unsafe { MCD_LIB.mcd_rst_f(self.core.as_ptr(), reset_vector, rst_and_halt) };
@@ -50,7 +69,17 @@ impl<'a> Core<'a> {
         }
     }
 
-    pub fn get_reset_classes(&self) -> anyhow::Result<impl Iterator<Item = ResetClass>> {
+    pub fn stop(&self, global: bool) -> anyhow::Result<()> {
+        // Call mcd_stop_f with global set to false (0) to stop only this core
+        let result = unsafe { MCD_LIB.mcd_stop_f(self.core.as_ptr(), global as u32) };
+        if result != 0 {
+            Err(expect_error(Some(self))).with_context(|| "Failed to stop core")
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn get_reset_classes(&self) -> anyhow::Result<impl Iterator<Item = ResetClass<'_>>> {
         let mut reset_classes = 0;
         let result =
             unsafe { MCD_LIB.mcd_qry_rst_classes_f(self.core.as_ptr(), &mut reset_classes) };
@@ -96,86 +125,139 @@ impl<'a> Core<'a> {
         }
     }
 
-    fn query_payload_size(&self) -> u32 {
+    fn query_payload_size(&self) -> anyhow::Result<u32> {
         if let Some(payload) = self.payload_size.get() {
-            return payload;
+            return Ok(payload);
         }
-
-        let mut max_payload = 0;
+        let mut payload = 0;
         let result =
-            unsafe { MCD_LIB.mcd_qry_max_payload_size_f(self.core.as_ptr(), &mut max_payload) };
-        assert_eq!(result, 0);
-        self.payload_size.replace(Some(max_payload));
-        log::trace!("Maximum payload is {}", max_payload);
-        max_payload
+            unsafe { MCD_LIB.mcd_qry_max_payload_size_f(self.core.as_ptr(), &mut payload) };
+        if result != 0 {
+            return Err(expect_error(Some(self))).context("Cannot query payload size");
+        }
+        anyhow::ensure!(payload > 0, "MCD returned a zero payload size");
+        self.payload_size.set(Some(payload));
+        Ok(payload)
     }
 
-    pub fn read_bytes(&self, mut addr: u64, mut length: usize) -> anyhow::Result<Vec<u8>> {
-        let payload_length = self.query_payload_size();
-
-        // TODO split the request into multiple transactions
-        assert!(payload_length >= length as u32);
-
-        let mut buffer: Vec<u8> = (0..length).map(|_| 0).collect();
-
-        // TODO this logic might be wrong, check the [crate::transaction] module
-        while length > 0 {
-            let mut transaction = create_transaction(addr, Type::Read, &mut buffer);
-
-            let mut transaction_list = mcd_txlist_st {
-                tx: &mut transaction as *mut mcd_tx_st,
-                num_tx: 1,
-                num_tx_ok: 0,
-            };
-            let result =
-                unsafe { MCD_LIB.mcd_execute_txlist_f(self.core.as_ptr(), &mut transaction_list) };
-            if result != 0 {
-                return Err(expect_error(Some(self)))
-                    .with_context(|| "Internal MCD library eror while trying to read data");
-            }
-
-            if transaction_list.num_tx_ok == 1 {
-                break;
-            }
-
-            addr += transaction.num_bytes_ok as u64;
-            length -= transaction.num_bytes_ok as usize;
-        }
-
-        Ok(buffer)
+    pub(crate) fn transfer(
+        &self,
+        address: crate::mcd_bindings::mcd_addr_st,
+        buffer: &mut [u8],
+        kind: Type,
+    ) -> anyhow::Result<()> {
+        self.transfer_with_width(address, buffer, kind, Some(4))
     }
 
-    pub fn write(&self, mut address: u64, mut data: Vec<u8>) -> anyhow::Result<()> {
-        let payload_length = self.query_payload_size();
-        assert!(payload_length >= data.len() as u32);
-
-        while !data.is_empty() {
-            let mut transaction = create_transaction(address, Type::Write, &mut data);
-
-            let mut transaction_list = mcd_txlist_st {
-                tx: (&mut transaction) as *mut mcd_tx_st,
-                num_tx: 1,
-                num_tx_ok: 0,
-            };
-
-            let result =
-                unsafe { MCD_LIB.mcd_execute_txlist_f(self.core.as_ptr(), &mut transaction_list) };
-
-            if result != 0 {
-                return Err(expect_error(Some(self)))
-                    .with_context(|| "Internal MCD library eror while trying to write data");
-            }
-
-            if transaction_list.num_tx_ok == 1 {
-                break;
-            }
-
-            address += transaction.num_bytes as u64;
-            data = data[(transaction.num_bytes as usize)..].into();
+    fn transfer_with_width(
+        &self,
+        address: crate::mcd_bindings::mcd_addr_st,
+        buffer: &mut [u8],
+        kind: Type,
+        width: Option<u8>,
+    ) -> anyhow::Result<()> {
+        if buffer.is_empty() {
+            return Ok(());
         }
+        address
+            .address
+            .checked_add((buffer.len() - 1) as u64)
+            .context("Address range overflows")?;
+        let payload = self.query_payload_size()? as usize;
+        crate::transaction::transfer_chunks(
+            address.address,
+            buffer,
+            payload,
+            width,
+            |offset, access_width, chunk| {
+                let mut transaction =
+                    create_transaction(address.address + offset as u64, kind, chunk);
+                transaction.access_width = access_width;
+                transaction.addr = address;
+                transaction.addr.address += offset as u64;
+                let mut list = mcd_txlist_st {
+                    tx: &mut transaction,
+                    num_tx: 1,
+                    num_tx_ok: 0,
+                };
+                let result = unsafe { MCD_LIB.mcd_execute_txlist_f(self.core.as_ptr(), &mut list) };
+                if result != 0 {
+                    return Err(expect_error(Some(self))).context(
+                        "Memory transaction failed; target may have been partially modified",
+                    );
+                }
+                Ok((list.num_tx_ok, transaction.num_bytes_ok as usize))
+            },
+        )
+    }
 
-        drop(data);
+    pub fn memory_spaces(&self) -> anyhow::Result<Vec<crate::memory::Region>> {
+        if self.memory_regions.borrow().is_none() {
+            let regions = crate::memory::query_regions(self)?;
+            *self.memory_regions.borrow_mut() = Some(regions);
+        }
+        Ok(self.memory_regions.borrow().as_ref().unwrap().clone())
+    }
 
+    fn memory_address(
+        &self,
+        address: u64,
+        length: usize,
+        space: Option<u32>,
+    ) -> anyhow::Result<crate::mcd_bindings::mcd_addr_st> {
+        let regions = self.memory_spaces()?;
+        let region = crate::memory::resolve_region(&regions, address, length, space)?;
+        Ok(crate::mcd_bindings::mcd_addr_st {
+            address,
+            mem_space_id: region.id,
+            addr_space_id: 0,
+            addr_space_type: 0,
+        })
+    }
+
+    pub fn read_bytes(&self, address: u64, length: usize) -> anyhow::Result<Vec<u8>> {
+        self.read_memory(address, length, None, None)
+    }
+    pub fn read_memory(
+        &self,
+        address: u64,
+        length: usize,
+        space: Option<u32>,
+        width: Option<u8>,
+    ) -> anyhow::Result<Vec<u8>> {
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        let address = self.memory_address(address, length, space)?;
+        let mut data = vec![0; length];
+        self.transfer_with_width(address, &mut data, Type::Read, width)?;
+        Ok(data)
+    }
+
+    /// Raw memory write; no flash algorithm or retry of incomplete transactions.
+    pub fn write(&self, address: u64, data: Vec<u8>) -> anyhow::Result<()> {
+        self.write_memory(address, data, None, None)
+    }
+    pub fn write_memory(
+        &self,
+        address: u64,
+        mut data: Vec<u8>,
+        space: Option<u32>,
+        width: Option<u8>,
+    ) -> anyhow::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let address = self.memory_address(address, data.len(), space)?;
+        self.transfer_with_width(address, &mut data, Type::Write, width)
+    }
+
+    /// Activates the current trigger set, reporting driver errors.
+    pub fn activate_triggers(&self) -> anyhow::Result<()> {
+        let result = unsafe { MCD_LIB.mcd_activate_trig_set_f(self.core.as_ptr()) };
+        if result != 0 {
+            return Err(expect_error(Some(self))).context("Cannot activate triggers");
+        }
         Ok(())
     }
 
@@ -205,8 +287,38 @@ impl<'a> Core<'a> {
         trigger_type: TriggerType,
         address: u64,
         size: u64,
-    ) -> anyhow::Result<Trigger> {
+    ) -> anyhow::Result<Trigger<'_>> {
         let mut trigger = mcd_trig_simple_core_st::create_trigger(trigger_type, address, size);
+        let mut trigger_id = 0;
+
+        let result = unsafe {
+            MCD_LIB.mcd_create_trig_f(
+                self.core.as_ptr(),
+                &mut trigger as *mut mcd_trig_simple_core_st as *mut c_void,
+                &mut trigger_id,
+            )
+        };
+
+        if result != 0 {
+            return Err(expect_error(Some(self))).with_context(|| "Library reported an error");
+        }
+
+        log::trace!("trigger is modified: {:?}", trigger.modified == TRUE);
+
+        Ok(Trigger {
+            core: self,
+            trigger_id,
+        })
+    }
+
+    pub fn create_hardware_breakpoint(
+        &self,
+        trigger_type: TriggerType,
+        address: u64,
+        size: u64,
+    ) -> anyhow::Result<Trigger<'_>> {
+        let mut trigger =
+            mcd_trig_simple_core_st::create_hardware_trigger(trigger_type, address, size);
         let mut trigger_id = 0;
 
         let result = unsafe {
@@ -246,7 +358,7 @@ impl<'a> Core<'a> {
         state.into()
     }
 
-    pub fn register_groups(&self) -> anyhow::Result<RegisterGroups> {
+    pub fn register_groups(&self) -> anyhow::Result<RegisterGroups<'_>> {
         RegisterGroups::from_core(self)
     }
 }
@@ -315,7 +427,7 @@ impl Trigger<'_> {
         Ok(state_output.into())
     }
 
-    pub fn remove(self) -> anyhow::Result<()> {
+    pub fn remove(&self) -> anyhow::Result<()> {
         let result = unsafe { MCD_LIB.mcd_remove_trig_f(self.core.core.as_ptr(), self.trigger_id) };
         if result != 0 {
             return Err(expect_error(Some(self.core))).with_context(|| "Cannot remove trigger");
@@ -403,6 +515,14 @@ impl From<mcd_core_state_st> for CoreInfo {
             trigger_id: value.trig_id,
             stop_reason,
             info,
+        }
+    }
+}
+
+impl Drop for Core<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.close_inner() {
+            log::warn!("{error:#}");
         }
     }
 }

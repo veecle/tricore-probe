@@ -1,0 +1,102 @@
+name: Build RPC for Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/rpc-windows-build.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-mcd/**'
+      - 'rpc/**'
+      - 'LICENSE-*'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      # Link the Rust executable's C runtime statically. Vendor DLLs remain external.
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rpc-windows-x64-release-static-crt
+      - name: Locate libclang for MCD bindings
+        run: |
+          $clangDirectory = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (-not (Test-Path (Join-Path $clangDirectory 'libclang.dll'))) {
+            throw "libclang.dll is missing from $clangDirectory"
+          }
+          "LIBCLANG_PATH=$clangDirectory" >> $env:GITHUB_ENV
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
+      - name: Test release executable and library
+        run: |
+          cargo test --locked --release -p tricore-rpc --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p rust-mcd --target x86_64-pc-windows-msvc -- --skip mcd_bindings::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build release executable
+        run: cargo build --locked --release -p tricore-rpc --bin tricore-rpc --target x86_64-pc-windows-msvc
+      - name: Package executable and documentation
+        run: |
+          $packageDirectory = Join-Path $env:RUNNER_TEMP 'tricore-rpc-windows-x64'
+          New-Item -ItemType Directory -Force $packageDirectory | Out-Null
+          Copy-Item 'target/x86_64-pc-windows-msvc/release/tricore-rpc.exe' $packageDirectory
+          Copy-Item 'rpc/README.md' (Join-Path $packageDirectory 'README.md')
+          Copy-Item 'rpc/examples/session.py' $packageDirectory
+          Copy-Item 'LICENSE-MIT', 'LICENSE-APACHE', 'Cargo.lock' $packageDirectory
+          $executable = Join-Path $packageDirectory 'tricore-rpc.exe'
+          & $executable --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash $executable -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  tricore-rpc.exe" | Set-Content (Join-Path $packageDirectory 'SHA256SUMS.txt')
+          @(
+            "Commit: $env:GITHUB_SHA"
+            "Target: x86_64-pc-windows-msvc"
+            "Profile: release; static CRT"
+            "Run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            "Compiler: $(rustc --version)"
+          ) | Set-Content (Join-Path $packageDirectory 'BUILD.txt')
+          @'
+          Windows x64: extract the complete ZIP into one directory.
+          No Rust installation or compilation is required on this PC.
+
+          Mock mode (no hardware or DAS needed):
+            .\tricore-rpc.exe --mock --port 3000
+
+          Hardware mode: install 64-bit Infineon DAS and its adapter drivers,
+          start the DAS server, then run:
+            .\tricore-rpc.exe --mcd-dll "C:\Program Files\DAS64\clients\mcdxdas.dll"
+
+          Connect scripts to http://127.0.0.1:3000/rpc.
+          The executable also launches its own worker; no second program is needed.
+          Vendor DLLs/drivers are not included. See README.md for API details.
+          '@ | Set-Content (Join-Path $packageDirectory 'START-HERE.txt')
+      - name: Upload Windows x64 download
+        id: artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tricore-rpc-windows-x64
+          path: ${{ runner.temp }}/tricore-rpc-windows-x64/
+          if-no-files-found: error
+          retention-days: 90
+      - name: Link download in build summary
+        env:
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: |
+          "## Windows x64 RPC server" >> $env:GITHUB_STEP_SUMMARY
+          "[Download tricore-rpc-windows-x64.zip]($env:ARTIFACT_URL)" >> $env:GITHUB_STEP_SUMMARY
+          "Extract the ZIP and run tricore-rpc.exe. Rust is not required on the destination PC; hardware access requires 64-bit Infineon DAS and its drivers." >> $env:GITHUB_STEP_SUMMARY

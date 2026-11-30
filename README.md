@@ -5,6 +5,16 @@ on Tricore chips. It uses publicly available Infineon tools to interface with th
 chips debug controller. As its name suggests, it is inspired by [`probe-run`](https://crates.io/crates/probe-run) and depends
 on the [`defmt`](https://defmt.ferrous-systems.com/) framework to integrate seamlessly just as `probe-run` does.
 
+## Persistent scripting server
+
+For local scripts that need to share a long-lived debug connection, see
+[`tricore-rpc`](rpc/README.md). It exposes core control, memory, registers, and
+breakpoints through `POST /rpc`, with a mock backend for development without hardware.
+
+Use RPC for interactive debugging and automation; the separate `debugger` demo
+has been removed. The `tricore-probe` cargo runner remains responsible for flashing
+programs and streaming RTT/defmt output. Both use the shared `rust-mcd` backend.
+
 ### Platform support
 Currently only [Windows](#windows-installation) and [Linux](#linux-installation) are supported.
 

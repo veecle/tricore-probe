@@ -37,8 +37,8 @@ impl Stacktrace {
             self.stack_frames
                 .iter()
                 .map(|ctx| ctx.return_address())
-                .chain([self.current_pc].into_iter())
-                .chain([self.current_upper.a11].into_iter()),
+                .chain([self.current_pc])
+                .chain([self.current_upper.a11]),
         )?;
 
         let mut stack_frames = Vec::new();

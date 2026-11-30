@@ -1,0 +1,22 @@
+name: RPC server
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p tricore-rpc
+      - run: "cargo test -p rust-mcd -- --skip mcd_bindings::"
+      - if: runner.os == 'Windows'
+        run: cargo test -p rust-mcd
+      - run: cargo clippy -p tricore-rpc -p rust-mcd --all-targets -- -D warnings
+      - run: cargo fmt -p tricore-rpc -p rust-mcd --check

@@ -8,6 +8,12 @@ use crate::{
 
 /// Initializes the MCD library.
 pub fn init() {
+    try_init().expect("Cannot initialize MCD library");
+}
+
+/// Initializes MCD, returning loading and initialization errors to the caller.
+pub fn try_init() -> anyhow::Result<()> {
+    MCD_LIB.try_get()?;
     log::debug!("Initializing MCD library");
     let mut author = [0i8; 32];
     let string = MCD_API_VER_AUTHOR.map(|c| c as i8);
@@ -31,5 +37,14 @@ pub fn init() {
     };
     let result = unsafe { MCD_LIB.mcd_initialize_f(&version_requirement, &mut output) };
     log::debug!("Initializing MCD library output: {:?}", output);
-    assert_eq!(result, 0);
+    anyhow::ensure!(result == 0, "MCD initialization failed: {result}");
+    Ok(())
+}
+
+/// Releases library state after a failed connection attempt.
+///
+/// # Safety
+/// All core/system handles must already be dropped and no other MCD calls may run.
+pub unsafe fn exit() {
+    MCD_LIB.mcd_exit_f();
 }

@@ -67,8 +67,11 @@ impl<'a> RegisterGroups<'a> {
     /// TODO Add/Reference documentation what the signifcance of index is. For
     /// a trivial setup with the Aurix Lite Kit v2 connected over MicroUSB, this
     /// must be 0.
-    pub fn get_group(&self, index: usize) -> anyhow::Result<RegisterGroup> {
-        let register_group = &self.register_groups[index];
+    pub fn get_group(&self, index: usize) -> anyhow::Result<RegisterGroup<'_>> {
+        let register_group = self
+            .register_groups
+            .get(index)
+            .context("Invalid register group")?;
 
         let mut number_of_registers = Default::default();
 
@@ -160,11 +163,33 @@ pub struct Register<'a> {
 impl Register<'_> {
     /// Returns the current value of the register in the target.
     pub fn read(&self) -> anyhow::Result<u32> {
-        let data = self.core.read_bytes(self.register.addr.address, 4)?;
+        anyhow::ensure!(
+            self.register.regsize == 32,
+            "Only 32-bit registers are supported"
+        );
+        let mut data = vec![0; 4];
+        self.core.transfer(
+            self.register.addr,
+            &mut data,
+            crate::transaction::Type::Read,
+        )?;
         let mut cursor = Cursor::new(data);
         cursor
             .read_u32::<byteorder::LE>()
             .with_context(|| "could not transform data to register value")
+    }
+
+    /// Writes a 32-bit register using its full MCD address-space descriptor.
+    pub fn write(&self, value: u32) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.register.regsize == 32,
+            "Only 32-bit registers are supported"
+        );
+        self.core.transfer(
+            self.register.addr,
+            &mut value.to_le_bytes(),
+            crate::transaction::Type::Write,
+        )
     }
 
     /// Returns the name of the register as reported from the debug
