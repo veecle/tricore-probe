@@ -115,6 +115,7 @@ register names are case-sensitive. Parameters are required unless marked optiona
 | `registers.read` | `core`, `group`, `name` | `{"value":123}` |
 | `registers.write` | `core`, `group`, `name`, `value`: u32 | `{}` |
 | `breakpoints.add` | `core`, `address`, `size`, `kind`: `instruction` or `read_write` | Session-local `{"id":1}` |
+| `breakpoints.arm` | Same as `breakpoints.add`; core must be running | Halts, installs/activates, resumes inside one worker command; returns `id`, `resume_accepted`, `timings_ms` |
 | `breakpoints.remove` | `id` | `{}` |
 
 Addresses accept unsigned JSON integers or `"0xD0000000"` strings. Transfers are
@@ -140,6 +141,15 @@ inclusive range offset (`size - 1`). IDs become invalid on detach or session los
 Follow the bundled Infineon demo's setup sequence: halt the core, add the
 breakpoint, then resume. `breakpoints.add` activates the trigger set but does not
 resume execution. A stop during setup is not evidence that the breakpoint fired.
+
+`breakpoints.arm` performs that setup sequence without HTTP round trips while
+halted. It does not wait for a hit; poll `core.state` and check PC afterward.
+An immediate hit after resume is allowed. Timings are cumulative milliseconds
+from worker-operation start, not exact halted duration. On failure, `error.data`
+reports the phase, any known `breakpoint_id`, and whether creation was attempted.
+It never retries resume or automatically removes a partially created trigger.
+Remove the reported ID, or detach if creation failed before an ID was returned.
+No hardware recovery or successful continuation is implied by a failed arm.
 
 On hardware, `core.state` also returns `stop_reason`, `info`, `hardware_thread_id`,
 `mcd_trigger_id`, and the MCD event flags in `events`. These are driver-reported

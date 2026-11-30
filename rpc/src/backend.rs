@@ -280,6 +280,82 @@ impl Backend for Mock {
 }
 
 #[derive(Debug)]
+pub struct ArmFailure {
+    pub details: Value,
+}
+impl std::fmt::Display for ArmFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Breakpoint arm failed; inspect error.data for phase and retained breakpoint"
+        )
+    }
+}
+impl std::error::Error for ArmFailure {}
+
+/// Halt, create/activate and resume without intervening HTTP requests.
+/// On failure, retain any trigger for removal/detach and never retry resume.
+pub fn arm_breakpoint(
+    backend: &mut dyn Backend,
+    params: crate::protocol::Breakpoint,
+) -> anyhow::Result<Value> {
+    use crate::protocol::Core;
+    let core = params.core;
+    let mut phase = "initial_state";
+    let mut breakpoint_id = None;
+    let mut creation_attempted = false;
+    let started = std::time::Instant::now();
+    let mut timings = serde_json::Map::new();
+    let operation = (|| -> anyhow::Result<()> {
+        let initial = backend.execute(&Command::State(Core { core }))?;
+        anyhow::ensure!(
+            initial["state"] == "running",
+            "Core must be running before arming; observed {}",
+            initial["state"]
+        );
+        phase = "halt";
+        backend.execute(&Command::Halt(Core { core }))?;
+        timings.insert(
+            "halt_return_ms".into(),
+            json!(started.elapsed().as_secs_f64() * 1000.0),
+        );
+        phase = "confirm_halted";
+        wait_state(backend, core, false)?;
+        timings.insert(
+            "halt_confirmed_ms".into(),
+            json!(started.elapsed().as_secs_f64() * 1000.0),
+        );
+        phase = "create_activate";
+        creation_attempted = true;
+        let result = backend.execute(&Command::Breakpoint(params))?;
+        breakpoint_id = Some(result["id"].as_u64().context("Missing breakpoint ID")?);
+        timings.insert(
+            "activated_ms".into(),
+            json!(started.elapsed().as_secs_f64() * 1000.0),
+        );
+        phase = "resume";
+        backend.execute(&Command::Resume(Core { core }))?;
+        timings.insert(
+            "resume_return_ms".into(),
+            json!(started.elapsed().as_secs_f64() * 1000.0),
+        );
+        // It may already have hit by the next state query. Do not require a
+        // running sample here, and do not issue a second resume.
+        Ok(())
+    })();
+    if let Err(error) = operation {
+        return Err(ArmFailure {
+            details: json!({"phase":phase,"error":format!("{error:#}"),
+            "breakpoint_id":breakpoint_id,"creation_attempted":creation_attempted,
+            "resume_retried":false,"timings_ms":timings,
+            "elapsed_ms":started.elapsed().as_secs_f64()*1000.0}),
+        }
+        .into());
+    }
+    Ok(json!({"id":breakpoint_id,"resume_accepted":true,"timings_ms":timings}))
+}
+
+#[derive(Debug)]
 pub struct ExclusiveFailure {
     pub details: Value,
 }
@@ -443,5 +519,102 @@ mod tests {
         assert!(exclusive(&mut backend, &operation).is_err());
         assert_eq!(backend.resume_calls, 0);
         assert!(backend.inner.running);
+    }
+}
+
+#[cfg(test)]
+mod arm_tests {
+    use super::*;
+    use crate::protocol::{Address, Breakpoint};
+
+    struct Probe {
+        inner: Mock,
+        calls: Vec<&'static str>,
+        fail: Option<&'static str>,
+        immediate_hit: bool,
+    }
+    impl Backend for Probe {
+        fn execute(&mut self, command: &Command) -> anyhow::Result<Value> {
+            let name = match command {
+                Command::State(_) => "state",
+                Command::Halt(_) => "halt",
+                Command::Breakpoint(_) => "create",
+                Command::Resume(_) => "resume",
+                _ => "other",
+            };
+            self.calls.push(name);
+            let result = self.inner.execute(command)?;
+            if self.fail == Some(name) {
+                bail!("Injected {name} failure");
+            }
+            if name == "resume" && self.immediate_hit {
+                self.inner.running = false;
+            }
+            Ok(result)
+        }
+        fn detach(&mut self) -> anyhow::Result<()> {
+            self.inner.detach()
+        }
+    }
+    fn params() -> Breakpoint {
+        Breakpoint {
+            core: 0,
+            address: Address(0x80001000),
+            size: 1,
+            kind: BreakpointKind::Instruction,
+        }
+    }
+    fn probe() -> Probe {
+        let mut inner = Mock::default();
+        inner.running = true;
+        Probe {
+            inner,
+            calls: vec![],
+            fail: None,
+            immediate_hit: false,
+        }
+    }
+    #[test]
+    fn arms_in_order_and_accepts_immediate_hit_without_resuming_again() {
+        let mut b = probe();
+        b.immediate_hit = true;
+        let result = arm_breakpoint(&mut b, params()).unwrap();
+        assert!(result["id"].is_u64());
+        assert_eq!(result["resume_accepted"], true);
+        assert_eq!(b.calls, ["state", "halt", "state", "create", "resume"]);
+        assert!(!b.inner.running);
+    }
+    #[test]
+    fn failures_report_phase_and_never_retry_or_resume_after_setup_error() {
+        for (failure, phase) in [
+            ("state", "initial_state"),
+            ("halt", "halt"),
+            ("create", "create_activate"),
+            ("resume", "resume"),
+        ] {
+            let mut b = probe();
+            b.fail = Some(failure);
+            let err = arm_breakpoint(&mut b, params()).unwrap_err();
+            let details = &err.downcast_ref::<ArmFailure>().unwrap().details;
+            assert_eq!(details["phase"], phase);
+            assert_eq!(
+                b.calls.iter().filter(|&&c| c == "resume").count(),
+                usize::from(failure == "resume")
+            );
+            if failure == "resume" {
+                assert!(details["breakpoint_id"].is_u64());
+            }
+            if failure == "create" {
+                assert_eq!(details["creation_attempted"], true);
+            }
+        }
+    }
+    #[test]
+    fn already_stopped_target_is_untouched() {
+        let mut b = probe();
+        b.inner.running = false;
+        assert!(arm_breakpoint(&mut b, params()).is_err());
+        assert_eq!(b.calls, ["state"]);
+        assert!(!b.inner.running);
     }
 }

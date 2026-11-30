@@ -32,6 +32,9 @@ impl RpcError {
         if let Some(failure) = error.downcast_ref::<crate::backend::ExclusiveFailure>() {
             result.data = Some(failure.details.clone());
         }
+        if let Some(failure) = error.downcast_ref::<crate::backend::ArmFailure>() {
+            result.data = Some(failure.details.clone());
+        }
         if let Some(failure) = error.downcast_ref::<crate::payload::Failure>() {
             result.code = -32007;
             result.data = Some(failure.details.clone());
@@ -157,6 +160,8 @@ pub enum Command {
     RegisterWrite(RegisterWrite),
     #[serde(rename = "breakpoints.add")]
     Breakpoint(Breakpoint),
+    #[serde(rename = "breakpoints.arm")]
+    ArmBreakpoint(Breakpoint),
     #[serde(rename = "breakpoints.remove")]
     RemoveBreakpoint(RemoveBreakpoint),
 }
@@ -181,6 +186,7 @@ const METHODS: &[&str] = &[
     "registers.read",
     "registers.write",
     "breakpoints.add",
+    "breakpoints.arm",
     "breakpoints.remove",
 ];
 
@@ -270,7 +276,7 @@ impl Command {
                 return Err(RpcError::params("Reset class must be 0..31"));
             }
         }
-        if let Self::Breakpoint(p) = self {
+        if let Self::Breakpoint(p) | Self::ArmBreakpoint(p) = self {
             if p.size == 0 || p.address.0.checked_add(p.size - 1).is_none() {
                 return Err(RpcError::params("Invalid breakpoint range"));
             }

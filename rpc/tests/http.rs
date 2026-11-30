@@ -546,3 +546,35 @@ async fn payload_call_mock_restores_context_and_rejects_invalid_input() {
         "running"
     );
 }
+
+#[tokio::test]
+async fn arm_breakpoint_is_one_worker_operation_and_validates_range() {
+    let server = Server::new();
+    server
+        .call("session.attach", json!({"device":"mock"}))
+        .await;
+    server.call("core.resume", json!({"core":0})).await;
+    let invalid = server
+        .call(
+            "breakpoints.arm",
+            json!({"core":0,"address":"0x1000","size":0,"kind":"instruction"}),
+        )
+        .await;
+    assert_eq!(invalid["error"]["code"], -32602);
+    let response = server
+        .call(
+            "breakpoints.arm",
+            json!({"core":0,"address":"0x1000","size":1,"kind":"instruction"}),
+        )
+        .await;
+    assert_eq!(response["result"]["resume_accepted"], true);
+    let id = response["result"]["id"].as_u64().unwrap();
+    assert_eq!(
+        server.call("core.state", json!({"core":0})).await["result"]["state"],
+        "running"
+    );
+    assert_eq!(
+        server.call("breakpoints.remove", json!({"id":id})).await["result"],
+        json!({})
+    );
+}

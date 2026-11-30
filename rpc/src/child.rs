@@ -236,6 +236,9 @@ fn attached(socket: &mut TcpStream, backend: &mut dyn Backend) -> anyhow::Result
                 crate::payload::execute(backend, p).map_err(RpcError::backend)
             }
             Command::Exclusive(ref p) => exclusive(backend, p).map_err(RpcError::backend),
+            Command::ArmBreakpoint(p) => {
+                crate::backend::arm_breakpoint(backend, p).map_err(RpcError::backend)
+            }
             ref command => backend.execute(command).map_err(RpcError::backend),
         };
         send(socket, result)?;
