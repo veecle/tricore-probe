@@ -317,6 +317,7 @@ impl<'a> Core<'a> {
         address: u64,
         size: u64,
     ) -> anyhow::Result<Trigger<'_>> {
+        anyhow::ensure!(size > 0, "Hardware breakpoint size must be nonzero");
         let mut trigger =
             mcd_trig_simple_core_st::create_hardware_trigger(trigger_type, address, size);
         let mut trigger_id = 0;

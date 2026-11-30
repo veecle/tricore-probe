@@ -134,8 +134,12 @@ multi-chunk read is not an atomic or independently verified snapshot.
 
 Register access preserves MCD address-space metadata and supports 32-bit registers.
 `memory.write` performs raw RAM/MMIO writes, not flash programming.
-Breakpoints request hardware resources; `size` is the MCD address range (use 1
-for a single instruction address). IDs become invalid on detach or session loss.
+Breakpoints request hardware resources; `size` is the number of byte addresses
+(use 1 for a single instruction address). The backend translates this to MCD's
+inclusive range offset (`size - 1`). IDs become invalid on detach or session loss.
+Follow the bundled Infineon demo's setup sequence: halt the core, add the
+breakpoint, then resume. `breakpoints.add` activates the trigger set but does not
+resume execution. A stop during setup is not evidence that the breakpoint fired.
 
 On hardware, `core.state` also returns `stop_reason`, `info`, `hardware_thread_id`,
 `mcd_trigger_id`, and the MCD event flags in `events`. These are driver-reported
