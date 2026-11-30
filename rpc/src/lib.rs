@@ -1,5 +1,6 @@
 mod backend;
 pub mod child;
+pub mod flash;
 mod ipc;
 pub mod protocol;
 mod worker;
@@ -19,7 +20,7 @@ use serde_json::{json, Value};
 pub fn router(worker: Worker) -> Router {
     Router::new()
         .route("/rpc", post(rpc))
-        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(DefaultBodyLimit::max(17 * 1024 * 1024))
         .with_state(worker)
 }
 

@@ -10,6 +10,8 @@ on the [`defmt`](https://defmt.ferrous-systems.com/) framework to integrate seam
 For local scripts that need to share a long-lived debug connection, see
 [`tricore-rpc`](rpc/README.md). It exposes core control, memory, registers, and
 breakpoints through `POST /rpc`, with a mock backend for development without hardware.
+It also accepts addressed hex bytes for explicit programming jobs through an
+installed Infineon AURIXFlasher.
 
 Use RPC for interactive debugging and automation; the separate `debugger` demo
 has been removed. The `tricore-probe` cargo runner remains responsible for flashing

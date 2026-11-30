@@ -458,3 +458,54 @@ async fn stalled_worker_is_terminated_and_inflight_write_is_not_replayed() {
         json!([0])
     );
 }
+
+#[tokio::test]
+async fn flash_job_detaches_excludes_target_operations_and_requires_reattach() {
+    let server = Server::new();
+    server
+        .call("session.attach", json!({"device":"mock"}))
+        .await;
+    let invalid=server.call("flash.program",json!({"address":"0xA0100000","data":"xyz","das_id":0,"erase":"affected_sectors","start":false})).await;
+    assert_eq!(invalid["error"]["code"], -32602);
+    assert_eq!(
+        server.call("session.status", json!({})).await["result"]["attached"],
+        true
+    );
+    let p = json!({"address":"0xA0100000","input":"00000000","das_id":0,"erase":"affected_sectors","start":false});
+    let job = server.call("flash.program", p.clone()).await["result"].clone();
+    assert_eq!(job["state"], "running");
+    assert_eq!(job["mock"], true);
+    assert_eq!(job["bytes"], 4);
+    for (method, params) in [
+        ("flash.program", p),
+        ("session.attach", json!({})),
+        ("session.discover", json!({})),
+        ("core.halt", json!({"core":0})),
+    ] {
+        assert_eq!(server.call(method, params).await["error"]["code"], -32005);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status = server.call("flash.status", json!({"id":job["id"]})).await;
+        if status["result"]["state"] == "succeeded" {
+            assert_eq!(status["result"]["outcome"], "simulated");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        server.call("core.halt", json!({"core":0})).await["error"]["code"],
+        -32004
+    );
+    assert_eq!(
+        server
+            .call("session.attach", json!({"device":"mock"}))
+            .await["result"]["attached"],
+        true
+    );
+    assert_eq!(
+        server.call("flash.status", json!({"id":"missing"})).await["error"]["code"],
+        -32006
+    );
+}

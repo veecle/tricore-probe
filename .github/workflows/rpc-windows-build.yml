@@ -83,7 +83,9 @@ jobs:
 
           Connect scripts to http://127.0.0.1:3000/rpc.
           The executable also launches its own worker; no second program is needed.
-          Vendor DLLs/drivers are not included. See README.md for API details.
+          Flash programming additionally requires AURIXFlasher.exe installed on this PC.
+          Set AURIX_FLASHER_PATH before starting the server; see README.md.
+          Vendor tools/DLLs/drivers are not included. See README.md for API details.
           '@ | Set-Content (Join-Path $packageDirectory 'START-HERE.txt')
       - name: Upload Windows x64 download
         id: artifact

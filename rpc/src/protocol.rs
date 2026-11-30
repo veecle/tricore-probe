@@ -101,6 +101,7 @@ params!(Breakpoint {
 });
 params!(RemoveBreakpoint { id: u64 });
 params!(Empty {});
+params!(FlashStatus { id: String });
 params!(Exclusive { operations: Vec<Command>, halt_cores: Option<Vec<usize>> });
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +113,10 @@ pub enum BreakpointKind {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Command {
+    #[serde(rename = "flash.program")]
+    FlashProgram(crate::flash::Program),
+    #[serde(rename = "flash.status")]
+    FlashStatus(FlashStatus),
     #[serde(rename = "session.discover")]
     Discover(Empty),
     #[serde(rename = "session.exclusive")]
@@ -150,6 +155,8 @@ pub enum Command {
     RemoveBreakpoint(RemoveBreakpoint),
 }
 const METHODS: &[&str] = &[
+    "flash.program",
+    "flash.status",
     "session.discover",
     "session.exclusive",
     "memory.spaces",
@@ -172,6 +179,9 @@ const METHODS: &[&str] = &[
 
 impl Command {
     pub fn validate(&self) -> Result<()> {
+        if let Self::FlashProgram(p) = self {
+            p.decode()?;
+        }
         if let Self::Attach(p) = self {
             if let Some(cores) = &p.cores {
                 validate_cores(cores)?;

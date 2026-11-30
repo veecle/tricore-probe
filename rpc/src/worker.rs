@@ -66,8 +66,10 @@ impl Worker {
                     lost: false,
                     generation: 0,
                     config,
+                    flash: crate::flash::Manager::default(),
                 };
                 while !stop.load(Ordering::Acquire) {
+                    supervisor.flash.poll();
                     match receiver.recv_timeout(Duration::from_millis(50)) {
                         Ok(job) => {
                             let result = supervisor.call(job.command, &stop);
@@ -115,9 +117,44 @@ struct Supervisor {
     lost: bool,
     generation: u64,
     config: WorkerConfig,
+    flash: crate::flash::Manager,
 }
 impl Supervisor {
     fn call(&mut self, command: Command, stop: &AtomicBool) -> Result<Value> {
+        self.flash.poll();
+        if let Command::FlashStatus(p) = &command {
+            return self.flash.status(&p.id);
+        }
+        if self.flash.busy() {
+            if matches!(command, Command::Status(_)) {
+                return Ok(
+                    json!({"attached":false,"programming":true,"lost":self.lost,"generation":self.generation}),
+                );
+            }
+            return Err(RpcError::new(
+                -32005,
+                "Flash job running; target operation was not executed",
+            ));
+        }
+        if let Command::FlashProgram(p) = command {
+            let prepared = crate::flash::Prepared::new(p, self.config.mock)?;
+            if self.process.is_some() {
+                // Do not launch the flasher unless native handle cleanup was acknowledged.
+                self.call(Command::Detach(crate::protocol::Empty {}), stop)?;
+                if let Some(mut process) = self.process.take() {
+                    process.shutdown();
+                }
+            }
+            self.lost = true;
+            if stop.load(Ordering::Acquire) {
+                return Err(RpcError::new(
+                    -32003,
+                    "Server stopping; flasher was not launched",
+                ));
+            }
+            return self.flash.start(prepared);
+        }
+
         if self
             .process
             .as_mut()

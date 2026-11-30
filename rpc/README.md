@@ -47,8 +47,8 @@ DLL selection, in order:
 For a 64-bit process, each installation is checked for `clients/mcdxdas.dll`
 then `bin/mcdxdas.dll`. A 32-bit process checks `win32` then `bin`. An explicit
 missing DLL fails rather than silently selecting another installation. The DLL
-must match the executable's architecture. The server does not start DAS, flash
-firmware, or automatically launch Wine/Docker.
+must match the executable's architecture. The server does not start DAS or automatically launch Wine/Docker.
+Explicit `flash.program` requests invoke a separately installed AURIXFlasher.
 
 ```powershell
 cargo run -p tricore-rpc -- --mcd-dll 'C:\Program Files\DAS64\clients\mcdxdas.dll'
@@ -180,7 +180,7 @@ whole-device snapshot. No HSM/ECC recovery algorithms are included.
 
 JSON-RPC 2.0 IDs, notifications and batches are supported. Notifications return
 HTTP 204 without a result; use IDs when success matters. Batches contain at most
-64 calls. HTTP bodies are limited to 1 MiB; the supervisor queue holds 64 commands.
+64 calls. HTTP bodies are limited to 17 MiB; the supervisor queue holds 64 commands.
 An accepted operation continues if its HTTP client disconnects.
 
 `--worker-timeout-ms` sets the per-command deadline (default 30000). Startup has
@@ -231,3 +231,94 @@ Tests launch local child processes. Process-exit recovery runs on Windows/macOS/
 the suspended-process timeout test uses Unix signals. Windows-generated C runtime
 layout tests are excluded by the portable library command above. CI also runs the
 complete `rust-mcd` test suite on Windows.
+
+
+## Programming from hex bytes
+
+`flash.program` converts contiguous hex bytes into an addressed Intel HEX file
+and invokes the separately installed Infineon AURIXFlasher. No ELF or `objcopy`
+is required. Start DAS and configure the executable **before starting the RPC
+server**:
+
+```powershell
+$env:AURIX_FLASHER_PATH = 'C:\Infineon\AURIXFlasherSoftwareTool\AURIXFlasher.exe'
+.\tricore-rpc.exe
+```
+
+That path is also the default. A request cannot choose an executable or supply
+arbitrary command-line arguments. Native hardware programming is intended for
+Windows; `--mock` never invokes the flasher or touches hardware.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"flash.program","params":{
+  "das_id":0,
+  "address":"0xA0100000",
+  "data":"00000000",
+  "erase":"affected_sectors",
+  "start":false
+}}
+```
+
+This is four zero bytes at the example address, **not a complete firmware image**.
+Choose an address and image valid for your specific device. `data` (also accepted
+as `input`) must contain 1..8 MiB of hex byte pairs without whitespace or a `0x`
+prefix. Addresses must fit within 32 bits, including the end of the image.
+The server validates encoding and bounds; the vendor tool handles device-specific
+memory layout, alignment, and programming restrictions. UCB programming is not
+enabled by this API.
+
+Required options:
+
+- `das_id`: explicit DAS port number passed as `-id`. This is the flasher's
+  target selector, not a CPU index or a guaranteed alias for the MCD adapter index.
+  Confirm the port assignment in DAS; it is not inferred from an attached session.
+- `erase`: `affected_sectors` uses the flasher's documented image-selected erase
+  default. Erasure can affect bytes outside the supplied range within those
+  sectors; the server does **not** back up or restore neighboring contents.
+  `off` passes `-erase off` for memory already appropriately erased. Neither mode
+  implements arbitrary byte patching or whole-device erase.
+- `start`: `false` passes `-start off`; `true` passes `-start on`. The flasher
+  normally resets and halts on connection. This interrupts normal ECU execution.
+
+Verification is always requested with `-ver on`. The effective command is:
+
+```text
+AURIXFlasher.exe -hex <temporary-input.hex> -id <das_id> -ver on -start off -log <temporary-log.xml>
+```
+
+`erase: "off"` adds `-erase off`, and `start: true` changes `-start off` to
+`-start on`. The optional `timeout_ms` is 1..600000 (default 120000).
+These flags follow [Infineon's CLI documentation](https://community.infineon.com/t5/Knowledge-Base-Articles/AURIX-MCU-Capabilities-of-the-AURIX-Flasher-Software-Tool/ta-p/448038).
+
+The response contains a random job `id`, `state: "running"`, byte count, and
+selected options. Poll it using:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"flash.status","params":{"id":"<job-id>"}}
+```
+
+Status is `running`, `succeeded`, or `failed`. Completion includes the exit code,
+message, and the last 16 KiB each of stdout, stderr, and the vendor XML log.
+`succeeded` means the flasher exited successfully with verification requested;
+`outcome: "flasher_reported_success"` is not an independent readback check.
+In mock mode the result is explicitly marked `mock: true`, `outcome: "simulated"`;
+no flash contents are modeled or retained in the mock target.
+
+The supervisor releases the current MCD session before launching the flasher.
+A detach failure prevents launch. While programming, all target operations and
+additional programming requests fail with `-32005`; `flash.status` and
+`session.status` remain available. Afterward, explicitly call `session.attach`
+to debug again. No old execution state or breakpoints are automatically restored.
+
+A failed or timed-out job may have partially erased/programmed the target.
+Timeout or excessive logs (4 MiB per output file) cause termination of the flasher
+process; the job reports an unknown outcome. Nothing is automatically retried or
+rolled back. Do not resend programming blindly after a lost HTTP response.
+Normal server shutdown also terminates an active flasher. Only the latest 32
+completed job results are retained, in memory, until server exit; temporary images
+and log files are removed on normal cleanup. Flasher setup/launch and unknown-job
+errors use `-32006`.
+
+This integration is tested with generated HEX records, mock HTTP sessions, and
+fake subprocesses. Physical flash programming with the vendor executable still
+requires bench validation.
