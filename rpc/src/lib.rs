@@ -101,3 +101,6 @@ async fn execute(worker: &Worker, value: Value, owner: Option<&str>) -> Option<V
         Err(error) => error.response(id),
     })
 }
+
+#[cfg(test)]
+mod http_tests;

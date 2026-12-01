@@ -261,9 +261,7 @@ pub fn execute(b: &mut dyn Backend, call: &Call) -> anyhow::Result<Value> {
     let mut touched = false;
     let mut restored = false;
     let mut original_running = false;
-    let mut mock = false;
     let operation = (|| -> anyhow::Result<Value> {
-        mock = b.execute(&Command::Status(p::Empty {}))?["backend"] == "mock";
         // Resolve every required register before stopping or modifying the target.
         for name in register_names() {
             groups.insert(name.clone(), b.register_group(call.core, &name)?);
@@ -342,6 +340,7 @@ pub fn execute(b: &mut dyn Backend, call: &Call) -> anyhow::Result<Value> {
         }
         write_reg(b, call.core, &groups, "PC", plan.trampoline)?;
         phase = "execute";
+        #[cfg(test)]
         b.arm_mock_payload(plan.completion);
         let deadline = Instant::now() + Duration::from_millis(call.timeout_ms);
         b.execute(&Command::Resume(p::Core { core: call.core }))?;
@@ -396,7 +395,7 @@ pub fn execute(b: &mut dyn Backend, call: &Call) -> anyhow::Result<Value> {
             );
         }
         Ok(
-            json!({"completed":true,"mock":mock,"results":results,"original_pc":saved["PC"],"original_running":original_running,"context_restored":true,"resumed":resume,"completion_pc":plan.completion,"scratch_restored":false,"watchdogs_modified":false}),
+            json!({"completed":true,"results":results,"original_pc":saved["PC"],"original_running":original_running,"context_restored":true,"resumed":resume,"completion_pc":plan.completion,"scratch_restored":false,"watchdogs_modified":false}),
         )
     })();
     match operation {
@@ -423,7 +422,7 @@ pub fn execute(b: &mut dyn Backend, call: &Call) -> anyhow::Result<Value> {
             } else {
                 None
             };
-            Err(Failure{details:json!({"phase":phase,"stopped_pc":stopped_pc,"trap_class":trap_class,"error":format!("{error:#}"),"mock":mock,"halted":halted,"halt_error":halt_result.and_then(|r|r.err()).map(|e|format!("{e:#}")),"context_restored":restored,"resumed":false,"saved_registers":saved,"register_groups":groups,"breakpoint_id":breakpoint,"breakpoint_cleanup_error":cleanup.and_then(|r|r.err()).map(|e|format!("{e:#}")),"scratch_restored":false,"outcome":"unknown"})}.into())
+            Err(Failure{details:json!({"phase":phase,"stopped_pc":stopped_pc,"trap_class":trap_class,"error":format!("{error:#}"),"halted":halted,"halt_error":halt_result.and_then(|r|r.err()).map(|e|format!("{e:#}")),"context_restored":restored,"resumed":false,"saved_registers":saved,"register_groups":groups,"breakpoint_id":breakpoint,"breakpoint_cleanup_error":cleanup.and_then(|r|r.err()).map(|e|format!("{e:#}")),"scratch_restored":false,"outcome":"unknown"})}.into())
         }
     }
 }

@@ -1,21 +1,32 @@
 //! Entry point for the persistent vendor-library subprocess. Never runs in HTTP handlers.
+use crate::backend::Hardware;
+#[cfg(test)]
+use crate::backend::Mock;
 use crate::{
-    backend::{exclusive, Backend, Hardware, Mock},
+    backend::{exclusive, Backend},
     ipc::{self, Request},
     protocol::{Attach, Command, Empty, Result, RpcError},
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, net::TcpStream};
+use std::collections::BTreeMap;
+use std::net::TcpStream;
 
 type Reply = Result<Value>;
 
 pub fn run(address: &str) -> anyhow::Result<()> {
+    run_with(address, hardware, discover)
+}
+
+fn run_with(
+    address: &str,
+    attach: fn(&mut TcpStream, Attach) -> anyhow::Result<bool>,
+    list: fn() -> anyhow::Result<Value>,
+) -> anyhow::Result<()> {
     let token = std::env::var("TRICORE_RPC_WORKER_TOKEN")?;
     // Ctrl+C belongs to the supervisor; do not interrupt restoration halfway through.
     ctrlc::set_handler(|| {})?;
     let mut socket = TcpStream::connect(address)?;
     ipc::write(&mut socket, &token)?;
-    let mock = std::env::var_os("TRICORE_RPC_WORKER_MOCK").is_some();
     while let Ok(request) = ipc::read::<Request>(&mut socket) {
         let command = match request {
             Request::Shutdown => {
@@ -30,45 +41,14 @@ pub fn run(address: &str) -> anyhow::Result<()> {
         }
         match command {
             Command::Attach(params) => {
-                if mock {
-                    let valid = params.device.as_deref().map_or(true, |s| s == "mock")
-                        && params.adapter.map_or(true, |i| i == 0)
-                        && params.system.map_or(true, |i| i == 0)
-                        && params.target.map_or(true, |i| i == 0)
-                        && params.cores.as_ref().map_or(true, |c| c == &[0]);
-                    if !valid {
-                        send(
-                            &mut socket,
-                            Err(RpcError::new(
-                                -32000,
-                                "Mock target is adapter/system/device/core 0, named mock",
-                            )),
-                        )?;
-                        continue;
-                    }
-                    let exit = attached(&mut socket, &mut Mock::default())?;
-                    send(&mut socket, Ok(json!({"attached":false})))?;
-                    if exit {
-                        return Ok(());
-                    }
-                } else if hardware(&mut socket, params)? {
+                if attach(&mut socket, params)? {
                     return Ok(());
                 }
             }
-            Command::Discover(_) => send(
-                &mut socket,
-                if mock {
-                    Ok(
-                        json!([{"adapter":0,"name":"mock","targets":[{"system":0,"device":0,"system_name":"mock","device_name":"mock","cores":[{"index":0,"name":"CPU0"}]}]}]),
-                    )
-                } else {
-                    discover().map_err(RpcError::backend)
-                },
-            )?,
-            Command::Status(_) | Command::Detach(_) => send(
-                &mut socket,
-                Ok(json!({"attached":false,"backend":if mock {"mock"} else {"mcd"}})),
-            )?,
+            Command::Discover(_) => send(&mut socket, list().map_err(RpcError::backend))?,
+            Command::Status(_) | Command::Detach(_) => {
+                send(&mut socket, Ok(json!({"attached":false,"backend":"mcd"})))?
+            }
             _ => send(
                 &mut socket,
                 Err(RpcError::new(-32001, "No target attached")),
@@ -243,6 +223,29 @@ fn attached(socket: &mut TcpStream, backend: &mut dyn Backend) -> anyhow::Result
         };
         send(socket, result)?;
     }
+}
+
+#[cfg(test)]
+fn discover_fixture() -> anyhow::Result<Value> {
+    Ok(json!([{"adapter":0,"targets":[{"cores":[{"index":0}]}]}]))
+}
+#[cfg(test)]
+fn attach_fixture(socket: &mut TcpStream, params: Attach) -> anyhow::Result<bool> {
+    if params.adapter.unwrap_or(0) != 0 {
+        send(
+            socket,
+            Err(RpcError::new(-32000, "Unknown fixture adapter")),
+        )?;
+        return Ok(false);
+    }
+    let exit = attached(socket, &mut Mock::default())?;
+    send(socket, Ok(json!({"attached":false})))?;
+    Ok(exit)
+}
+
+#[cfg(test)]
+pub(crate) fn run_fixture(address: &str) -> anyhow::Result<()> {
+    run_with(address, attach_fixture, discover_fixture)
 }
 
 #[cfg(test)]

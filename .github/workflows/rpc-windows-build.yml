@@ -74,10 +74,7 @@ jobs:
           Windows x64: extract the complete ZIP into one directory.
           No Rust installation or compilation is required on this PC.
 
-          Mock mode (no hardware or DAS needed):
-            .\tricore-rpc.exe --mock --port 3000
-
-          Hardware mode: install 64-bit Infineon DAS and its adapter drivers,
+          Install 64-bit Infineon DAS and its adapter drivers,
           start the DAS server, then run:
             .\tricore-rpc.exe --mcd-dll "C:\Program Files\DAS64\clients\mcdxdas.dll"
 

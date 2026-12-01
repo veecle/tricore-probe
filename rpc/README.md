@@ -13,7 +13,7 @@ section (or the download link in the run summary). Extract the ZIP and read
 `START-HERE.txt`. GitHub sign-in is required to download Actions artifacts.
 
 ```powershell
-.\tricore-rpc.exe --mock --port 3000
+.\tricore-rpc.exe --port 3000
 ```
 
 No Rust installation is needed on the destination PC. Hardware mode still needs
@@ -21,8 +21,7 @@ No Rust installation is needed on the destination PC. Hardware mode still needs
 API documentation, Python example, licenses, dependency lockfile, build identity,
 and executable SHA-256 checksum. It does not include vendor DLLs or drivers.
 
-The workflow builds `x86_64-pc-windows-msvc` (Windows x64) in release mode, tests
-the release executable with the mock backend, and links its C runtime statically.
+The workflow builds `x86_64-pc-windows-msvc` (Windows x64) in release mode, runs the release tests, and links its C runtime statically.
 The same executable launches the isolated MCD worker automatically.
 
 Relevant pushes create a new download; artifacts are retained for 90 days,
@@ -54,10 +53,9 @@ Explicit `flash.program` requests invoke a separately installed AURIXFlasher.
 cargo run -p tricore-rpc -- --mcd-dll 'C:\Program Files\DAS64\clients\mcdxdas.dll'
 ```
 
-For API development on macOS, Linux, or Windows without hardware:
+To list targets from another terminal while the server is running:
 
 ```sh
-cargo run -p tricore-rpc -- --mock --port 3000
 python3 rpc/examples/session.py
 ```
 
@@ -155,8 +153,7 @@ On hardware, `core.state` also returns `stop_reason`, `info`, `hardware_thread_i
 `mcd_trigger_id`, and the MCD event flags in `events`. These are driver-reported
 details, not an inferred stop cause. `mcd_trigger_id` is the native driver ID,
 not the session-local ID returned by `breakpoints.add`. A `debug` state alone
-does not establish that a particular breakpoint fired. The mock returns only
-`state` and does not simulate hardware stop causes.
+does not establish that a particular breakpoint fired.
 
 ## Exclusive operations
 
@@ -235,11 +232,6 @@ normal cleanup before termination. Killing a vendor process does not restore a
 halted target. HTTP remains independent of vendor failures, but abrupt termination
 of the HTTP process itself is outside the orderly-shutdown guarantee.
 
-The mock has one core, memory space 1, sparse zero-filled memory and registers
-all `D0..D15`, `A0..A15`, and payload context registers in group 0. Step adds two to PC; breakpoints do not
-simulate instruction execution. Reattach creates a fresh mock. Tests validate
-service behavior and injected failures, not physical hardware.
-
 ## Validation
 
 ```sh
@@ -269,7 +261,7 @@ $env:AURIX_FLASHER_PATH = 'C:\Infineon\AURIXFlasherSoftwareTool\AURIXFlasher.exe
 
 That path is also the default. A request cannot choose an executable or supply
 arbitrary command-line arguments. Native hardware programming is intended for
-Windows; `--mock` never invokes the flasher or touches hardware.
+Windows.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"flash.program","params":{
@@ -323,8 +315,7 @@ Status is `running`, `succeeded`, or `failed`. Completion includes the exit code
 message, and the last 16 KiB each of stdout, stderr, and the vendor XML log.
 `succeeded` means the flasher exited successfully with verification requested;
 `outcome: "flasher_reported_success"` is not an independent readback check.
-In mock mode the result is explicitly marked `mock: true`, `outcome: "simulated"`;
-no flash contents are modeled or retained in the mock target.
+
 
 The supervisor releases the current MCD session before launching the flasher.
 A detach failure prevents launch. While programming, all target operations and
@@ -341,7 +332,7 @@ completed job results are retained, in memory, until server exit; temporary imag
 and log files are removed on normal cleanup. Flasher setup/launch and unknown-job
 errors use `-32006`.
 
-This integration is tested with generated HEX records, mock HTTP sessions, and
+This integration is tested with generated HEX records, HTTP tests, and
 fake subprocesses. Physical flash programming with the vendor executable still
 requires bench validation.
 
@@ -447,13 +438,6 @@ neither disabled nor serviced. Other cores, peripherals, external watchdogs,
 and time continue according to the target's existing debug configuration. Payload
 writes outside reserved space are not undone. Traps/NMIs remain possible despite
 masking ordinary interrupts. Do not assume a host timeout prevents ECU reset.
-
-In `--mock` mode the call lifecycle completes deterministically with `mock: true`;
-it does not interpret the input instructions or compute their results. Unit tests
-exercise restoration and injected failures, and HTTP tests exercise the API.
-Instruction/CSA/interrupt definitions are based on Infineon's
-[TC1.6 instruction manual](https://www.infineon.com/assets/row/public/documents/10/44/infineon-tc2xx-architecture-vol2-usermanual-en.pdf)
-and [TC1.6.2 architecture manual](https://www.infineon.com/assets/row/public/documents/10/44/infineon-aurix-architecture-vol1-usermanual-en.pdf).
 
 ### Client-controlled debug sequences
 

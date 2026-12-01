@@ -1,3 +1,4 @@
+use crate::{router, Worker, WorkerConfig};
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -6,7 +7,6 @@ use axum::{
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use tower::ServiceExt;
-use tricore_rpc::{router, Worker, WorkerConfig};
 
 struct Server {
     app: Router,
@@ -15,8 +15,7 @@ struct Server {
 }
 impl Server {
     fn new() -> Self {
-        let mut config = WorkerConfig::new(true).unwrap();
-        config.executable = env!("CARGO_BIN_EXE_tricore-rpc").into();
+        let config = WorkerConfig::new().unwrap();
         let (worker, thread) = Worker::spawn_config(config).unwrap();
         Self {
             app: router(worker.clone()),
@@ -429,8 +428,7 @@ async fn native_worker_exit_keeps_http_alive_and_requires_explicit_reattach() {
 #[cfg(unix)]
 #[tokio::test]
 async fn stalled_worker_is_terminated_and_inflight_write_is_not_replayed() {
-    let mut config = WorkerConfig::new(true).unwrap();
-    config.executable = env!("CARGO_BIN_EXE_tricore-rpc").into();
+    let mut config = WorkerConfig::new().unwrap();
     config.timeout = std::time::Duration::from_millis(200);
     let (worker, thread) = Worker::spawn_config(config).unwrap();
     let server = Server {
@@ -465,94 +463,6 @@ async fn stalled_worker_is_terminated_and_inflight_write_is_not_replayed() {
             .call("memory.read", json!({"core":0,"address":0,"length":1}))
             .await["result"]["data"],
         json!([0])
-    );
-}
-
-#[tokio::test]
-async fn flash_job_detaches_excludes_target_operations_and_requires_reattach() {
-    let server = Server::new();
-    server
-        .call("session.attach", json!({"device":"mock"}))
-        .await;
-    let invalid=server.call("flash.program",json!({"address":"0xA0100000","data":"xyz","das_id":0,"erase":"affected_sectors","start":false})).await;
-    assert_eq!(invalid["error"]["code"], -32602);
-    assert_eq!(
-        server.call("session.status", json!({})).await["result"]["attached"],
-        true
-    );
-    let p = json!({"address":"0xA0100000","input":"00000000","das_id":0,"erase":"affected_sectors","start":false});
-    let job = server.call("flash.program", p.clone()).await["result"].clone();
-    assert_eq!(job["state"], "running");
-    assert_eq!(job["mock"], true);
-    assert_eq!(job["bytes"], 4);
-    for (method, params) in [
-        ("flash.program", p),
-        ("session.attach", json!({})),
-        ("session.discover", json!({})),
-        ("core.halt", json!({"core":0})),
-    ] {
-        assert_eq!(server.call(method, params).await["error"]["code"], -32005);
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let status = server.call("flash.status", json!({"id":job["id"]})).await;
-        if status["result"]["state"] == "succeeded" {
-            assert_eq!(status["result"]["outcome"], "simulated");
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(
-        server.call("core.halt", json!({"core":0})).await["error"]["code"],
-        -32004
-    );
-    assert_eq!(
-        server
-            .call("session.attach", json!({"device":"mock"}))
-            .await["result"]["attached"],
-        true
-    );
-    assert_eq!(
-        server.call("flash.status", json!({"id":"missing"})).await["error"]["code"],
-        -32006
-    );
-}
-
-#[tokio::test]
-async fn payload_call_mock_restores_context_and_rejects_invalid_input() {
-    let server = Server::new();
-    server
-        .call("session.attach", json!({"device":"mock"}))
-        .await;
-    server
-        .call(
-            "registers.write",
-            json!({"core":0,"group":0,"name":"PC","value":4096}),
-        )
-        .await;
-    server.call("core.resume", json!({"core":0})).await;
-    let p = json!({"core":0,"address":"0x70100000","input":"0090","entry_offset":0,"scratch":{"address":"0x70004000","length":4096},"arguments":{"D4":123},"result_registers":["D2"],"timeout_ms":100,"resume_after":true});
-    let result = server.call("payload.call", p.clone()).await;
-    assert_eq!(result["result"]["completed"], true, "{result}");
-    assert_eq!(result["result"]["mock"], true);
-    assert_eq!(result["result"]["original_pc"], 4096);
-    assert_eq!(result["result"]["resumed"], true);
-    assert_eq!(
-        server
-            .call("registers.read", json!({"core":0,"group":0,"name":"PC"}))
-            .await["result"]["value"],
-        4096
-    );
-    let mut invalid = p;
-    invalid["address"] = json!("0xa0000000");
-    assert_eq!(
-        server.call("payload.call", invalid).await["error"]["code"],
-        -32602
-    );
-    assert_eq!(
-        server.call("core.state", json!({"core":0})).await["result"]["state"],
-        "running"
     );
 }
 
@@ -643,4 +553,10 @@ async fn claimed_sequence_uses_generic_trigger_and_run_operations() {
         server.call("core.state", json!({"core":0})).await["result"]["state"],
         "running"
     );
+}
+
+#[test]
+#[ignore = "supervisor IPC subprocess"]
+fn worker_process() {
+    crate::child::run_fixture(&std::env::var("RPC_TEST_ADDRESS").unwrap()).unwrap();
 }

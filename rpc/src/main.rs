@@ -9,9 +9,6 @@ use std::{
 struct Args {
     #[arg(long, default_value_t = 3000)]
     port: u16,
-    /// Use a deterministic simulated target without loading MCD.
-    #[arg(long)]
-    mock: bool,
     /// Explicit vendor DLL path (must match this executable's architecture).
     #[arg(long)]
     mcd_dll: Option<std::path::PathBuf>,
@@ -29,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(address) = args.worker_address {
         return tricore_rpc::child::run(&address);
     }
-    let mut config = tricore_rpc::WorkerConfig::new(args.mock)?;
+    let mut config = tricore_rpc::WorkerConfig::new()?;
     config.dll = args.mcd_dll.map(|p| p.canonicalize()).transpose()?;
     config.timeout = std::time::Duration::from_millis(args.worker_timeout_ms);
     let listener =
@@ -43,9 +40,8 @@ async fn main() -> anyhow::Result<()> {
         let _ = shutdown.try_send(());
     })?;
     eprintln!(
-        "RPC listening at http://{}/rpc (backend: {})",
-        listener.local_addr()?,
-        if args.mock { "mock" } else { "mcd" }
+        "RPC listening at http://{}/rpc (MCD)",
+        listener.local_addr()?
     );
     let stopping = worker.stopping.clone();
     let result = axum::serve(listener, tricore_rpc::router(worker))

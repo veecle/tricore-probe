@@ -31,23 +31,21 @@ pub struct Worker {
 #[derive(Clone)]
 pub struct WorkerConfig {
     pub executable: PathBuf,
-    pub mock: bool,
     pub dll: Option<PathBuf>,
     pub timeout: Duration,
 }
 impl WorkerConfig {
-    pub fn new(mock: bool) -> io::Result<Self> {
+    pub fn new() -> io::Result<Self> {
         Ok(Self {
             executable: std::env::current_exe()?,
-            mock,
             dll: None,
             timeout: Duration::from_secs(30),
         })
     }
 }
 impl Worker {
-    pub fn spawn(mock: bool) -> io::Result<(Self, thread::JoinHandle<()>)> {
-        Self::spawn_config(WorkerConfig::new(mock)?)
+    pub fn spawn() -> io::Result<(Self, thread::JoinHandle<()>)> {
+        Self::spawn_config(WorkerConfig::new()?)
     }
     pub fn spawn_config(config: WorkerConfig) -> io::Result<(Self, thread::JoinHandle<()>)> {
         if config.timeout.is_zero() {
@@ -179,7 +177,7 @@ impl Supervisor {
             ));
         }
         if let Command::FlashProgram(p) = command {
-            let prepared = crate::flash::Prepared::new(p, self.config.mock)?;
+            let prepared = crate::flash::Prepared::new(p)?;
             if self.process.is_some() {
                 // Do not launch the flasher unless native handle cleanup was acknowledged.
                 self.call(Command::Detach(crate::protocol::Empty {}), stop)?;
@@ -209,7 +207,7 @@ impl Supervisor {
             match command {
                 Command::Status(_) | Command::Detach(_) => {
                     return Ok(
-                        json!({"attached":false,"lost":self.lost,"generation":self.generation,"backend":if self.config.mock {"mock"} else {"mcd"}}),
+                        json!({"attached":false,"lost":self.lost,"generation":self.generation,"backend":"mcd"}),
                     )
                 }
                 Command::Attach(_) | Command::Discover(_) => {
@@ -298,18 +296,19 @@ impl Process {
         getrandom::getrandom(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
         let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let mut command = ProcessCommand::new(&config.executable);
+        #[cfg(not(test))]
         command
             .arg("--worker-address")
-            .arg(listener.local_addr()?.to_string())
+            .arg(listener.local_addr()?.to_string());
+        #[cfg(test)]
+        command
+            .args(["--ignored", "--exact", "http_tests::worker_process"])
+            .env("RPC_TEST_ADDRESS", listener.local_addr()?.to_string());
+        command
             .env("TRICORE_RPC_WORKER_TOKEN", &token)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
-        // Do not inherit a stale backend setting from the shell.
-        command.env_remove("TRICORE_RPC_WORKER_MOCK");
-        if config.mock {
-            command.env("TRICORE_RPC_WORKER_MOCK", "1");
-        }
         if let Some(path) = &config.dll {
             command.env("TRICORE_MCD_DLL", path);
         }

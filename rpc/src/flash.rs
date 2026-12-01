@@ -113,18 +113,20 @@ pub(crate) struct Prepared {
     directory: TempDir,
     executable: PathBuf,
     params: Program,
-    mock: bool,
     length: usize,
 }
 impl Prepared {
-    pub fn new(params: Program, mock: bool) -> Result<Self> {
-        let data = params.decode()?;
+    pub fn new(params: Program) -> Result<Self> {
         let executable = std::env::var_os("AURIX_FLASHER_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 PathBuf::from(r"C:\Infineon\AURIXFlasherSoftwareTool\AURIXFlasher.exe")
             });
-        if !mock && !executable.is_file() {
+        Self::with_executable(params, executable)
+    }
+    fn with_executable(params: Program, executable: PathBuf) -> Result<Self> {
+        let data = params.decode()?;
+        if !executable.is_file() {
             return Err(error(
                 "Set AURIX_FLASHER_PATH to the installed AURIXFlasher.exe",
             ));
@@ -139,7 +141,6 @@ impl Prepared {
             directory,
             executable,
             params,
-            mock,
             length: data.len(),
         })
     }
@@ -165,17 +166,15 @@ impl Prepared {
     }
 }
 struct Active {
-    child: Option<Child>,
+    child: Child,
     prepared: Prepared,
     began: Instant,
     result: Value,
 }
 impl Drop for Active {
     fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 #[derive(Default)]
@@ -194,22 +193,16 @@ impl Manager {
         let mut random = [0u8; 16];
         getrandom::getrandom(&mut random).map_err(error)?;
         let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let child = if prepared.mock {
-            None
-        } else {
-            let out = File::create(prepared.directory.path().join("stdout.log")).map_err(error)?;
-            let err = File::create(prepared.directory.path().join("stderr.log")).map_err(error)?;
-            Some(
-                prepared
-                    .command()
-                    .stdin(Stdio::null())
-                    .stdout(out)
-                    .stderr(err)
-                    .spawn()
-                    .map_err(error)?,
-            )
-        };
-        let result = json!({"id":id,"state":"running","mock":prepared.mock,"address":format!("0x{:08x}",prepared.params.address.0),"bytes":prepared.length,"das_id":prepared.params.das_id,"erase":prepared.params.erase,"start":prepared.params.start,"verification_requested":true,"outcome":"unknown","reattach_required":true});
+        let out = File::create(prepared.directory.path().join("stdout.log")).map_err(error)?;
+        let err = File::create(prepared.directory.path().join("stderr.log")).map_err(error)?;
+        let child = prepared
+            .command()
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .map_err(error)?;
+        let result = json!({"id":id,"state":"running","address":format!("0x{:08x}",prepared.params.address.0),"bytes":prepared.length,"das_id":prepared.params.das_id,"erase":prepared.params.erase,"start":prepared.params.start,"verification_requested":true,"outcome":"unknown","reattach_required":true});
         self.active = Some(Active {
             child,
             prepared,
@@ -240,8 +233,8 @@ impl Manager {
                     "Flasher timed out; programming may be incomplete".to_owned()
                 },
             ))
-        } else if let Some(child) = active.child.as_mut() {
-            match child.try_wait() {
+        } else {
+            match active.child.try_wait() {
                 Ok(Some(status)) => Some((
                     if status.success() {
                         "succeeded"
@@ -259,19 +252,13 @@ impl Manager {
                 Ok(None) => None,
                 Err(e) => Some(("failed", "unknown", None, e.to_string())),
             }
-        } else if elapsed >= Duration::from_millis(1000) {
-            Some(("succeeded", "simulated", Some(0), String::new()))
-        } else {
-            None
         };
         if let Some((state, outcome, code, message)) = finish {
             // Retain exclusive ownership until the direct child has actually exited.
-            if let Some(child) = active.child.as_mut() {
-                if child.try_wait().ok().flatten().is_none() {
-                    let _ = child.kill();
-                    if child.try_wait().ok().flatten().is_none() {
-                        return;
-                    }
+            if active.child.try_wait().ok().flatten().is_none() {
+                let _ = active.child.kill();
+                if active.child.try_wait().ok().flatten().is_none() {
+                    return;
                 }
             }
             let mut active = self.active.take().unwrap();
@@ -380,7 +367,8 @@ mod tests {
         p.address = Address(0);
         p.timeout_ms = Some(0);
         assert!(p.decode().is_err());
-        let prepared = Prepared::new(params(), true).unwrap();
+        let prepared =
+            Prepared::with_executable(params(), std::env::current_exe().unwrap()).unwrap();
         let args: Vec<_> = prepared
             .command()
             .get_args()
@@ -393,7 +381,7 @@ mod tests {
         let mut p = params();
         p.erase = Erase::Off;
         p.start = true;
-        let prepared = Prepared::new(p, true).unwrap();
+        let prepared = Prepared::with_executable(p, std::env::current_exe().unwrap()).unwrap();
         let args: Vec<_> = prepared
             .command()
             .get_args()
@@ -407,12 +395,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mut p = params();
         p.timeout_ms = Some(timeout);
-        let mut prepared = Prepared::new(p, true).unwrap();
+        let mut prepared = Prepared::with_executable(p, std::env::current_exe().unwrap()).unwrap();
         let executable = prepared.directory.path().join("fake flasher");
         fs::write(&executable, format!("#!/bin/sh\n{script}\n")).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         prepared.executable = executable;
-        prepared.mock = false;
         prepared
     }
     #[cfg(unix)]
@@ -447,7 +434,7 @@ mod tests {
         assert_eq!(done["exit_code"], 7);
         let job = manager.start(fake("exec sleep 10", 40)).unwrap();
         assert!(manager
-            .start(Prepared::new(params(), true).unwrap())
+            .start(Prepared::with_executable(params(), std::env::current_exe().unwrap()).unwrap())
             .is_err());
         let done = finish(&mut manager, job["id"].as_str().unwrap());
         assert_eq!(done["state"], "failed");
@@ -469,8 +456,8 @@ mod tests {
         assert_eq!(done["state"], "failed");
         assert!(done["message"].as_str().unwrap().contains("Log limit"));
         assert_eq!(done["stdout"].as_str().unwrap().len(), 16384);
-        let mut prepared = Prepared::new(params(), true).unwrap();
-        prepared.mock = false;
+        let mut prepared =
+            Prepared::with_executable(params(), std::env::current_exe().unwrap()).unwrap();
         prepared.executable = prepared.directory.path().join("does-not-exist");
         assert!(manager.start(prepared).is_err());
         assert!(!manager.busy());
