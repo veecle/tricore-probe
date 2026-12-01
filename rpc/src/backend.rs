@@ -77,6 +77,8 @@ impl Backend for Hardware<'_> {
                 }));
             }
             Command::Halt(p) => self.core(p.core)?.stop(false)?,
+            Command::NativeTriggers(p) => return Ok(json!(self.core(p.core)?.trigger_ids()?)),
+            Command::ResumeGlobal(p) => self.core(p.core)?.run_scoped(true)?,
             Command::Resume(p) => self.core(p.core)?.run()?,
             Command::Step(p) => self.core(p.core)?.step()?,
             Command::ResetClasses(p) => {
@@ -116,7 +118,7 @@ impl Backend for Hardware<'_> {
                 let reg = group.register(&p.name).context("Unknown register")?;
                 reg.write(p.value)?;
             }
-            Command::Breakpoint(p) => {
+            Command::ExactIp(p) | Command::Breakpoint(p) => {
                 let position = self
                     .core_indices
                     .iter()
@@ -127,23 +129,37 @@ impl Backend for Hardware<'_> {
                     BreakpointKind::Instruction => TriggerType::IP,
                     BreakpointKind::ReadWrite => TriggerType::RW,
                 };
-                let trigger = core.create_hardware_breakpoint(kind, p.address.0, p.size)?;
+                let trigger = if matches!(command, Command::ExactIp(_)) {
+                    core.create_exact_ip_breakpoint(p.address.0)?
+                } else {
+                    core.create_hardware_breakpoint(kind, p.address.0, p.size)?
+                };
+                let native_id = trigger.id();
                 let id = self.next_id;
                 self.next_id += 1;
                 // Retain the handle even if activation fails, so detach can clean it up.
                 self.breakpoints.insert(id, (position, trigger));
                 core.activate_triggers().with_context(|| format!("Breakpoint {id} was created but activation failed; remove it or detach before retrying"))?;
-                return Ok(json!({"id":id}));
+                return Ok(if matches!(command, Command::ExactIp(_)) {
+                    json!({"id":id, "native_id":native_id})
+                } else {
+                    json!({"id":id})
+                });
             }
-            Command::RemoveBreakpoint(p) => {
+            Command::RemoveModel(p) | Command::RemoveBreakpoint(p) => {
                 let (index, trigger) = self
                     .breakpoints
                     .get(&p.id)
                     .context("Unknown breakpoint id")?;
                 let index = *index;
-                trigger.remove()?;
-                self.breakpoints.remove(&p.id);
-                self.cores[index].activate_triggers()?;
+                if matches!(command, Command::RemoveModel(_)) {
+                    trigger.remove_sole_trigger()?;
+                    self.breakpoints.remove(&p.id);
+                } else {
+                    trigger.remove()?;
+                    self.breakpoints.remove(&p.id);
+                    self.cores[index].activate_triggers()?;
+                }
             }
             _ => bail!("Session lifecycle command cannot run as a target operation"),
         }
@@ -210,7 +226,11 @@ impl Backend for Mock {
                 Self::core(p.core)?;
                 self.running = false;
             }
-            Command::Resume(p) => {
+            Command::NativeTriggers(p) => {
+                Self::core(p.core)?;
+                return Ok(json!(self.breakpoints.keys().collect::<Vec<_>>()));
+            }
+            Command::ResumeGlobal(p) | Command::Resume(p) => {
                 Self::core(p.core)?;
                 self.running = true;
                 if let Some(completion) = self.payload_completion.take() {
@@ -258,13 +278,20 @@ impl Backend for Mock {
                 Self::register(p.group, &p.name)?;
                 self.registers.insert(p.name.clone(), p.value);
             }
-            Command::Breakpoint(p) => {
+            Command::ExactIp(p) | Command::Breakpoint(p) => {
                 Self::core(p.core)?;
                 self.next_id += 1;
                 self.breakpoints.insert(self.next_id, p.address.0);
-                return Ok(json!({"id":self.next_id}));
+                return Ok(if matches!(command, Command::ExactIp(_)) {
+                    json!({"id":self.next_id,"native_id":self.next_id})
+                } else {
+                    json!({"id":self.next_id})
+                });
             }
-            Command::RemoveBreakpoint(p) => {
+            Command::RemoveModel(p) | Command::RemoveBreakpoint(p) => {
+                if matches!(command, Command::RemoveModel(_)) {
+                    anyhow::ensure!(self.breakpoints.len() == 1, "Trigger ownership changed");
+                }
                 self.breakpoints
                     .remove(&p.id)
                     .context("Unknown breakpoint id")?;
@@ -565,8 +592,10 @@ mod arm_tests {
         }
     }
     fn probe() -> Probe {
-        let mut inner = Mock::default();
-        inner.running = true;
+        let inner = Mock {
+            running: true,
+            ..Mock::default()
+        };
         Probe {
             inner,
             calls: vec![],

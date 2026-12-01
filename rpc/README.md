@@ -454,3 +454,21 @@ exercise restoration and injected failures, and HTTP tests exercise the API.
 Instruction/CSA/interrupt definitions are based on Infineon's
 [TC1.6 instruction manual](https://www.infineon.com/assets/row/public/documents/10/44/infineon-tc2xx-architecture-vol2-usermanual-en.pdf)
 and [TC1.6.2 architecture manual](https://www.infineon.com/assets/row/public/documents/10/44/infineon-aurix-architecture-vol1-usermanual-en.pdf).
+
+### Client-controlled debug sequences
+
+A client can serialize several calls that require decisions between replies.
+Generate a random 128-bit value, hex-encode it, and send it in the
+`X-RPC-Owner` header with `session.claim`, every subsequent request, and
+`session.release` (both methods take empty params). Claims cover the entire
+server worker, including attachment changes. Other callers receive a busy
+error. Release only drops the reservation. A disconnected client can release
+with the same token, or the operator can restart the server. A claim has no
+automatic timeout or target-state rollback.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `core.resume_global` | `core` | Requests MCD global run from the selected core |
+| `breakpoints.list_native` | `core` | Array of native trigger IDs for that core |
+| `breakpoints.add_exact_ip` | `core`, `address`, `kind="instruction"`, `size=1` | Session handle and native trigger ID. Uses the resolved instruction address space and checks the driver's returned request before activation |
+| `breakpoints.remove_model` | `id` (session handle) | Removes a verified singleton native trigger without activating the remaining set. Physical trigger state is target dependent |

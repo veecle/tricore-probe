@@ -19,6 +19,7 @@ use std::{
 use tokio::sync::oneshot;
 
 pub struct Job {
+    owner: Option<String>,
     pub command: Command,
     pub reply: oneshot::Sender<Result<Value>>,
 }
@@ -68,11 +69,16 @@ impl Worker {
                     config,
                     flash: crate::flash::Manager::default(),
                 };
+                let mut owner = None;
                 while !stop.load(Ordering::Acquire) {
                     supervisor.flash.poll();
                     match receiver.recv_timeout(Duration::from_millis(50)) {
                         Ok(job) => {
-                            let result = supervisor.call(job.command, &stop);
+                            let result = match authorize(&mut owner, job.owner, &job.command) {
+                                Ok(true) => supervisor.call(job.command, &stop),
+                                Ok(false) => Ok(json!({})),
+                                Err(error) => Err(error),
+                            };
                             let _ = job.reply.send(result);
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => (),
@@ -86,6 +92,9 @@ impl Worker {
         Ok((Self { sender, stopping }, handle))
     }
     pub async fn call(&self, command: Command) -> Result<Value> {
+        self.call_owned(command, None).await
+    }
+    pub(crate) async fn call_owned(&self, command: Command, owner: Option<&str>) -> Result<Value> {
         command.validate()?;
         if self.stopping.load(Ordering::Acquire) {
             return Err(RpcError::new(
@@ -95,7 +104,11 @@ impl Worker {
         }
         let (reply, receive) = oneshot::channel();
         self.sender
-            .try_send(Job { command, reply })
+            .try_send(Job {
+                command,
+                reply,
+                owner: owner.map(str::to_owned),
+            })
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => {
                     RpcError::new(-32002, "Worker queue is full; request was not executed")
@@ -112,6 +125,35 @@ impl Worker {
         })?
     }
 }
+/// Runs on the same FIFO as target operations, including attach and detach.
+fn authorize(
+    owner: &mut Option<String>,
+    caller: Option<String>,
+    command: &Command,
+) -> Result<bool> {
+    if owner.is_some() && *owner != caller {
+        return Err(RpcError::new(-32002, "Worker claimed by another caller"));
+    }
+    match command {
+        Command::Claim(_) => {
+            let token = caller
+                .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| {
+                    RpcError::params("Claim requires a 32-hex-digit X-RPC-Owner header")
+                })?;
+            *owner = Some(token);
+            Ok(false)
+        }
+        Command::Release(_) => {
+            if owner.take().is_none() {
+                return Err(RpcError::params("Worker has no active claim"));
+            }
+            Ok(false)
+        }
+        _ => Ok(true),
+    }
+}
+
 struct Supervisor {
     process: Option<Process>,
     lost: bool,
@@ -439,6 +481,7 @@ mod tests {
         worker
             .sender
             .try_send(Job {
+                owner: None,
                 command: Command::Status(Empty {}),
                 reply,
             })

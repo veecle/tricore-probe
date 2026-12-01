@@ -262,12 +262,36 @@ impl<'a> Core<'a> {
     }
 
     pub fn run(&self) -> anyhow::Result<()> {
-        let result = unsafe { MCD_LIB.mcd_run_f(self.core.as_ptr(), 0) };
+        self.run_scoped(false)
+    }
+
+    pub fn run_scoped(&self, global: bool) -> anyhow::Result<()> {
+        let result = unsafe { MCD_LIB.mcd_run_f(self.core.as_ptr(), global as u32) };
         if result != 0 {
             Err(expect_error(Some(self))).with_context(|| "Internal library reported an error")
         } else {
             Ok(())
         }
+    }
+
+    /// Query the actual vendor trigger model, not just our local handles.
+    pub fn trigger_ids(&self) -> anyhow::Result<Vec<u32>> {
+        let mut ids = vec![0; 64];
+        let mut count = ids.len() as u32;
+        let rc = unsafe {
+            MCD_LIB.mcd_qry_trig_set_f(self.core.as_ptr(), 0, &mut count, ids.as_mut_ptr())
+        };
+        anyhow::ensure!(
+            rc == 0,
+            "Trigger enumeration failed: {}",
+            expect_error(Some(self))
+        );
+        anyhow::ensure!(
+            count <= ids.len() as u32,
+            "Trigger enumeration exceeded capacity"
+        );
+        ids.truncate(count as usize);
+        Ok(ids)
     }
 
     pub fn step(&self) -> anyhow::Result<()> {
@@ -317,9 +341,35 @@ impl<'a> Core<'a> {
         address: u64,
         size: u64,
     ) -> anyhow::Result<Trigger<'_>> {
+        self.hardware_breakpoint(trigger_type, address, size, false)
+    }
+
+    /// Use the same address descriptor as the verified instruction read.
+    pub fn create_exact_ip_breakpoint(&self, address: u64) -> anyhow::Result<Trigger<'_>> {
+        self.hardware_breakpoint(TriggerType::IP, address, 1, true)
+    }
+
+    fn hardware_breakpoint(
+        &self,
+        trigger_type: TriggerType,
+        address: u64,
+        size: u64,
+        exact_ip: bool,
+    ) -> anyhow::Result<Trigger<'_>> {
         anyhow::ensure!(size > 0, "Hardware breakpoint size must be nonzero");
         let mut trigger =
             mcd_trig_simple_core_st::create_hardware_trigger(trigger_type, address, size);
+        if exact_ip {
+            trigger.addr_start = self.memory_address(address, 1, None)?;
+        }
+        let requested = (
+            trigger.type_,
+            trigger.option,
+            trigger.action,
+            trigger.addr_start.address,
+            trigger.addr_start.mem_space_id,
+            trigger.addr_range,
+        );
         let mut trigger_id = 0;
 
         let result = unsafe {
@@ -336,10 +386,31 @@ impl<'a> Core<'a> {
 
         log::trace!("trigger is modified: {:?}", trigger.modified == TRUE);
 
-        Ok(Trigger {
+        let handle = Trigger {
             core: self,
             trigger_id,
-        })
+        };
+        if exact_ip
+            && (trigger.modified != 0
+                || requested
+                    != (
+                        trigger.type_,
+                        trigger.option,
+                        trigger.action,
+                        trigger.addr_start.address,
+                        trigger.addr_start.mem_space_id,
+                        trigger.addr_range,
+                    ))
+        {
+            if trigger_id == 0 {
+                handle.remove_sole_trigger()
+            } else {
+                handle.remove()
+            }
+            .context("Modified instruction trigger could not be removed")?;
+            anyhow::bail!("Driver changed the requested instruction breakpoint");
+        }
+        Ok(handle)
     }
 
     pub fn download_triggers(&self) {
@@ -410,6 +481,25 @@ pub struct Trigger<'a> {
 }
 
 impl Trigger<'_> {
+    pub fn id(&self) -> u32 {
+        self.trigger_id
+    }
+    /// DAS can assign ID zero. Its set-removal fallback is valid only for a
+    /// verified singleton set owned by this handle.
+    pub fn remove_sole_trigger(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.core.trigger_ids()? == [self.trigger_id],
+            "Trigger ownership changed"
+        );
+        if self.trigger_id != 0 {
+            return self.remove();
+        }
+        let rc = unsafe { MCD_LIB.mcd_remove_trig_set_f(self.core.core.as_ptr()) };
+        if rc != 0 {
+            return Err(expect_error(Some(self.core))).context("Cannot remove sole trigger");
+        }
+        Ok(())
+    }
     pub fn get_state(&self) -> anyhow::Result<TriggerState> {
         let mut state_output = mcd_trig_state_st::default();
         let result = unsafe {
@@ -526,6 +616,14 @@ impl From<mcd_core_state_st> for CoreInfo {
     }
 }
 
+impl Drop for Core<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.close_inner() {
+            log::warn!("{error:#}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod state_tests {
     use super::*;
@@ -548,13 +646,5 @@ mod state_tests {
         assert!(state.events.stopped);
         assert_eq!(state.stop_reason, "B");
         assert!(state.info.contains('\u{fffd}'));
-    }
-}
-
-impl Drop for Core<'_> {
-    fn drop(&mut self) {
-        if let Err(error) = self.close_inner() {
-            log::warn!("{error:#}");
-        }
     }
 }

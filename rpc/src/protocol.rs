@@ -136,6 +136,18 @@ pub enum Command {
     Attach(Attach),
     #[serde(rename = "session.detach")]
     Detach(Empty),
+    #[serde(rename = "core.resume_global")]
+    ResumeGlobal(Core),
+    #[serde(rename = "breakpoints.list_native")]
+    NativeTriggers(Core),
+    #[serde(rename = "breakpoints.add_exact_ip")]
+    ExactIp(Breakpoint),
+    #[serde(rename = "breakpoints.remove_model")]
+    RemoveModel(RemoveBreakpoint),
+    #[serde(rename = "session.claim")]
+    Claim(Empty),
+    #[serde(rename = "session.release")]
+    Release(Empty),
     #[serde(rename = "session.status")]
     Status(Empty),
     #[serde(rename = "core.state")]
@@ -174,6 +186,12 @@ const METHODS: &[&str] = &[
     "memory.spaces",
     "session.attach",
     "session.detach",
+    "core.resume_global",
+    "breakpoints.list_native",
+    "breakpoints.add_exact_ip",
+    "breakpoints.remove_model",
+    "session.claim",
+    "session.release",
     "session.status",
     "core.state",
     "core.halt",
@@ -274,6 +292,13 @@ impl Command {
         if let Self::Reset(p) = self {
             if p.class >= 32 {
                 return Err(RpcError::params("Reset class must be 0..31"));
+            }
+        }
+        if let Self::ExactIp(p) = self {
+            if !matches!(p.kind, BreakpointKind::Instruction) || p.size != 1 {
+                return Err(RpcError::params(
+                    "Exact instruction breakpoint requires kind=instruction and size=1",
+                ));
             }
         }
         if let Self::Breakpoint(p) | Self::ArmBreakpoint(p) = self {

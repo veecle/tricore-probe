@@ -25,11 +25,20 @@ impl Server {
         }
     }
     async fn request(&self, body: impl Into<Body>) -> (StatusCode, Value) {
-        let request = Request::post("/rpc")
+        self.owned_request(body, None).await
+    }
+    async fn owned_request(
+        &self,
+        body: impl Into<Body>,
+        owner: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::post("/rpc")
             .header("host", "127.0.0.1:3000")
-            .header("content-type", "application/json")
-            .body(body.into())
-            .unwrap();
+            .header("content-type", "application/json");
+        if let Some(owner) = owner {
+            builder = builder.header("x-rpc-owner", owner);
+        }
+        let request = builder.body(body.into()).unwrap();
         let response = self.app.clone().oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -576,5 +585,62 @@ async fn arm_breakpoint_is_one_worker_operation_and_validates_range() {
     assert_eq!(
         server.call("breakpoints.remove", json!({"id":id})).await["result"],
         json!({})
+    );
+}
+
+#[tokio::test]
+async fn claimed_sequence_uses_generic_trigger_and_run_operations() {
+    let server = Server::new();
+    let owner = "0123456789abcdef0123456789abcdef";
+    let call = |method, params| {
+        server.owned_request(
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+            Some(owner),
+        )
+    };
+    assert!(call("session.claim", json!({})).await.1["error"].is_null());
+    assert_eq!(
+        server.call("session.release", json!({})).await["error"]["code"],
+        -32002
+    );
+    assert_eq!(
+        server.call("session.detach", json!({})).await["error"]["code"],
+        -32002
+    );
+    assert_eq!(
+        call("session.attach", json!({"device":"mock"})).await.1["result"]["attached"],
+        true
+    );
+    let bp = call(
+        "breakpoints.add_exact_ip",
+        json!({"core":0,"address":4096,"kind":"instruction","size":1}),
+    )
+    .await
+    .1;
+    assert_eq!(
+        call("breakpoints.list_native", json!({"core":0})).await.1["result"],
+        json!([bp["result"]["native_id"]])
+    );
+    assert_eq!(
+        call("breakpoints.remove_model", json!({"id":bp["result"]["id"]}))
+            .await
+            .1["result"],
+        json!({})
+    );
+    assert_eq!(
+        call("breakpoints.list_native", json!({"core":0})).await.1["result"],
+        json!([])
+    );
+    assert_eq!(
+        call("core.resume_global", json!({"core":0})).await.1["result"],
+        json!({})
+    );
+    assert_eq!(
+        call("session.release", json!({})).await.1["result"],
+        json!({})
+    );
+    assert_eq!(
+        server.call("core.state", json!({"core":0})).await["result"]["state"],
+        "running"
     );
 }

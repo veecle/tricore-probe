@@ -60,6 +60,7 @@ async fn rpc(State(worker): State<Worker>, headers: HeaderMap, body: Bytes) -> R
             return Json(RpcError::new(-32700, "Parse error").response(Value::Null)).into_response()
         }
     };
+    let owner = headers.get("x-rpc-owner").and_then(|v| v.to_str().ok());
     match value {
         Value::Array(values) => {
             if values.is_empty() || values.len() > MAX_BATCH {
@@ -70,7 +71,7 @@ async fn rpc(State(worker): State<Worker>, headers: HeaderMap, body: Bytes) -> R
             }
             let mut responses = Vec::new();
             for value in values {
-                if let Some(response) = execute(&worker, value).await {
+                if let Some(response) = execute(&worker, value, owner).await {
                     responses.push(response);
                 }
             }
@@ -80,19 +81,19 @@ async fn rpc(State(worker): State<Worker>, headers: HeaderMap, body: Bytes) -> R
                 Json(responses).into_response()
             }
         }
-        value => match execute(&worker, value).await {
+        value => match execute(&worker, value, owner).await {
             Some(response) => Json(response).into_response(),
             None => StatusCode::NO_CONTENT.into_response(),
         },
     }
 }
-async fn execute(worker: &Worker, value: Value) -> Option<Value> {
+async fn execute(worker: &Worker, value: Value, owner: Option<&str>) -> Option<Value> {
     let call = match parse_call(value) {
         Ok(call) => call,
         Err(response) => return Some(response),
     };
     let result = match call.command {
-        Ok(command) => worker.call(command).await,
+        Ok(command) => worker.call_owned(command, owner).await,
         Err(error) => Err(error),
     };
     call.id.map(|id| match result {
