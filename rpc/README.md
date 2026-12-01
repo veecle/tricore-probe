@@ -373,9 +373,9 @@ checks conservative address windows, not ownership or the exact chip's RAM sizes
 
 | Core | Code window (global PSPR, end exclusive) | Scratch window (global DSPR, end exclusive) |
 |---|---|---|
-| 0 | `0x70100000..0x70104000` | `0x70000000..0x70010000` |
-| 1 | `0x60100000..0x60104000` | `0x60000000..0x60010000` |
-| 2 | `0x50100000..0x50104000` | `0x50000000..0x50010000` |
+| 0 | `0x70100000..0x70104000` | `0x70000000..0x70030000` |
+| 1 | `0x60100000..0x60104000` | `0x60000000..0x60030000` |
+| 2 | `0x50100000..0x50104000` | `0x50000000..0x50030000` |
 
 Only cores 0..2 are initially accepted, and the core must exist and be selected
 in the session. The code address is 4-byte aligned, and the hex input contains
@@ -387,7 +387,8 @@ are rejected as upload addresses. Using PSPR avoids instruction-cache aliases;
 the trampoline starts with ISYNC, which does not itself invalidate I-cache.
 
 Scratch is 64-byte aligned, 4096..65536 bytes, and must fit wholly in the selected
-DSPR window. Its first 1024 bytes hold 16 private 64-byte CSAs, followed by a
+DSPR window. The selected target must actually provide the requested range.
+Its first 1024 bytes hold 16 private 64-byte CSAs, followed by a
 64-byte stack guard. The remaining space is a downward-growing stack, initially
 pointed to by A10 at the region's upper end. Code/scratch contents are overwritten
 and not restored. Simple checks reject overlap with the original PC, stack

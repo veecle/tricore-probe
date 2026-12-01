@@ -120,8 +120,8 @@ impl Call {
             "scratch must be 64-byte aligned and 4096..65536 bytes"
         );
         ensure!(
-            self.scratch.address.0 >= base && scratch_end <= base + 0x10000,
-            "Scratch must fit in the selected core's first 64 KiB of global DSPR"
+            self.scratch.address.0 >= base && scratch_end <= base + 0x30000,
+            "Scratch must fit in the selected core's first 192 KiB of global DSPR"
         );
         for name in self.arguments.keys() {
             ensure!(
@@ -179,6 +179,9 @@ fn stopped(s: &str) -> bool {
     matches!(s, "halted" | "debug")
 }
 fn halt(b: &mut dyn Backend, core: usize) -> anyhow::Result<()> {
+    if stopped(&state(b, core)?) {
+        return Ok(());
+    }
     b.execute(&Command::Halt(p::Core { core }))?;
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -315,7 +318,7 @@ pub fn execute(b: &mut dyn Backend, call: &Call) -> anyhow::Result<Value> {
         }
         scratch[CSA_BYTES..CSA_BYTES + 64].copy_from_slice(&CANARY);
         write_mem(b, call.core, plan.csa, scratch)?;
-        let bp = b.execute(&Command::Breakpoint(p::Breakpoint {
+        let bp = b.execute(&Command::ExactIp(p::Breakpoint {
             core: call.core,
             address: Address(plan.completion as u64),
             kind: p::BreakpointKind::Instruction,
@@ -377,7 +380,7 @@ pub fn execute(b: &mut dyn Backend, call: &Call) -> anyhow::Result<Value> {
             results.insert(name.clone(), read_reg(b, call.core, &groups, name)?);
         }
         phase = "restore";
-        b.execute(&Command::RemoveBreakpoint(p::RemoveBreakpoint {
+        b.execute(&Command::RemoveModel(p::RemoveBreakpoint {
             id: breakpoint.unwrap(),
         }))?;
         breakpoint = None;
@@ -417,8 +420,7 @@ pub fn execute(b: &mut dyn Backend, call: &Call) -> anyhow::Result<Value> {
                 .filter(|pc| *pc >= plan.trap_table && *pc < plan.trap_table + 256)
                 .map(|pc| (pc - plan.trap_table) / 32);
             let cleanup = if halted {
-                breakpoint
-                    .map(|id| b.execute(&Command::RemoveBreakpoint(p::RemoveBreakpoint { id })))
+                breakpoint.map(|id| b.execute(&Command::RemoveModel(p::RemoveBreakpoint { id })))
             } else {
                 None
             };
@@ -613,6 +615,9 @@ mod tests {
         }
         let mut p = params();
         p.scratch.address = Address(0x70010000);
+        assert!(p.plan().is_ok());
+        let mut p = params();
+        p.scratch.address = Address(0x70030000);
         assert!(p.plan().is_err());
         let mut p = params();
         p.arguments.insert("PC".into(), 0);
