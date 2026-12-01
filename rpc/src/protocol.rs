@@ -35,10 +35,6 @@ impl RpcError {
         if let Some(failure) = error.downcast_ref::<crate::backend::ArmFailure>() {
             result.data = Some(failure.details.clone());
         }
-        if let Some(failure) = error.downcast_ref::<crate::payload::Failure>() {
-            result.code = -32007;
-            result.data = Some(failure.details.clone());
-        }
         result
     }
     pub fn response(&self, id: Value) -> Value {
@@ -86,12 +82,12 @@ params!(Read {
 params!(Write { core: usize, address: Address, data: Vec<u8>, space: Option<u32>, width: Option<u8> });
 params!(RegisterRead {
     core: usize,
-    group: usize,
+    group: Option<usize>,
     name: String
 });
 params!(RegisterWrite {
     core: usize,
-    group: usize,
+    group: Option<usize>,
     name: String,
     value: u32
 });
@@ -120,8 +116,6 @@ pub enum BreakpointKind {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Command {
-    #[serde(rename = "payload.call")]
-    Payload(crate::payload::Call),
     #[serde(rename = "flash.program")]
     FlashProgram(crate::flash::Program),
     #[serde(rename = "flash.status")]
@@ -178,7 +172,6 @@ pub enum Command {
     RemoveBreakpoint(RemoveBreakpoint),
 }
 const METHODS: &[&str] = &[
-    "payload.call",
     "flash.program",
     "flash.status",
     "session.discover",
@@ -210,9 +203,6 @@ const METHODS: &[&str] = &[
 
 impl Command {
     pub fn validate(&self) -> Result<()> {
-        if let Self::Payload(p) = self {
-            p.plan().map_err(|e| RpcError::params(e.to_string()))?;
-        }
         if let Self::FlashProgram(p) = self {
             p.decode()?;
         }

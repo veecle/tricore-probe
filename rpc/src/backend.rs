@@ -11,9 +11,6 @@ pub trait Backend {
     fn register_group(&mut self, _core: usize, _name: &str) -> anyhow::Result<usize> {
         Ok(0)
     }
-    // Only the deterministic mock uses this hook; hardware executes the actual instructions.
-    #[cfg(test)]
-    fn arm_mock_payload(&mut self, _completion: u32) {}
 
     fn execute(&mut self, command: &Command) -> anyhow::Result<Value>;
     fn detach(&mut self) -> anyhow::Result<()>;
@@ -106,16 +103,24 @@ impl Backend for Hardware<'_> {
                     .write_memory(p.address.0, p.data.clone(), p.space, p.width)?
             }
             Command::RegisterRead(p) => {
+                let index = match p.group {
+                    Some(index) => index,
+                    None => self.register_group(p.core, &p.name)?,
+                };
                 let core = self.core(p.core)?;
                 let groups = core.register_groups()?;
-                let group = groups.get_group(p.group)?;
+                let group = groups.get_group(index)?;
                 let reg = group.register(&p.name).context("Unknown register")?;
                 return Ok(json!({"value":reg.read()?}));
             }
             Command::RegisterWrite(p) => {
+                let index = match p.group {
+                    Some(index) => index,
+                    None => self.register_group(p.core, &p.name)?,
+                };
                 let core = self.core(p.core)?;
                 let groups = core.register_groups()?;
-                let group = groups.get_group(p.group)?;
+                let group = groups.get_group(index)?;
                 let reg = group.register(&p.name).context("Unknown register")?;
                 reg.write(p.value)?;
             }

@@ -8,7 +8,6 @@ pub struct Mock {
     breakpoints: BTreeMap<u64, u64>,
     next_id: u64,
     pub(super) running: bool,
-    payload_completion: Option<u32>,
 }
 impl Mock {
     pub(super) fn running() -> Self {
@@ -23,16 +22,17 @@ impl Mock {
     }
     fn register(group: usize, name: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
-            group == 0 && crate::payload::register_names().iter().any(|n| n == name),
+            group == 0
+                && ((name.len() > 1
+                    && matches!(name.as_bytes()[0], b'A' | b'D')
+                    && name[1..].parse::<u8>().is_ok_and(|n| n < 16))
+                    || ["PCXI", "FCX", "LCX", "BTV", "PSW", "ICR", "PC"].contains(&name)),
             "Unknown register or group"
         );
         Ok(())
     }
 }
 impl Backend for Mock {
-    fn arm_mock_payload(&mut self, completion: u32) {
-        self.payload_completion = Some(completion);
-    }
     fn execute(&mut self, command: &Command) -> anyhow::Result<Value> {
         match command {
             Command::Spaces(p) => {
@@ -61,10 +61,6 @@ impl Backend for Mock {
             Command::ResumeGlobal(p) | Command::Resume(p) => {
                 Self::core(p.core)?;
                 self.running = true;
-                if let Some(completion) = self.payload_completion.take() {
-                    self.registers.insert("PC".into(), completion);
-                    self.running = false;
-                }
             }
             Command::Step(p) => {
                 Self::core(p.core)?;
@@ -98,12 +94,12 @@ impl Backend for Mock {
             }
             Command::RegisterRead(p) => {
                 Self::core(p.core)?;
-                Self::register(p.group, &p.name)?;
+                Self::register(p.group.unwrap_or(0), &p.name)?;
                 return Ok(json!({"value":self.registers.get(&p.name).copied().unwrap_or(0)}));
             }
             Command::RegisterWrite(p) => {
                 Self::core(p.core)?;
-                Self::register(p.group, &p.name)?;
+                Self::register(p.group.unwrap_or(0), &p.name)?;
                 self.registers.insert(p.name.clone(), p.value);
             }
             Command::ExactIp(p) | Command::Breakpoint(p) => {
@@ -132,4 +128,33 @@ impl Backend for Mock {
         self.breakpoints.clear();
         Ok(())
     }
+}
+
+#[test]
+fn register_read_write_resolve_group_when_omitted() {
+    let mut backend = Mock::default();
+    let write = Command::RegisterWrite(crate::protocol::RegisterWrite {
+        core: 0,
+        group: None,
+        name: "PC".into(),
+        value: 123,
+    });
+    backend.execute(&write).unwrap();
+    assert_eq!(
+        backend
+            .execute(&Command::RegisterRead(crate::protocol::RegisterRead {
+                core: 0,
+                group: None,
+                name: "PC".into(),
+            }))
+            .unwrap(),
+        json!({"value": 123})
+    );
+    assert!(backend
+        .execute(&Command::RegisterRead(crate::protocol::RegisterRead {
+            core: 0,
+            group: None,
+            name: "missing".into(),
+        }))
+        .is_err());
 }

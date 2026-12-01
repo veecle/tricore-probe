@@ -102,7 +102,6 @@ register names are case-sensitive. Parameters are required unless marked optiona
 | `session.status` | none | `attached`, `lost`, `generation`, backend; worker PID if alive |
 | `session.detach` | none | `{"attached":false}` after cleanup |
 | `session.exclusive` | `operations`; optional `halt_cores` | Results and restoration report |
-| `payload.call` | See SRAM payload section below | Results and restoration status; synchronous exclusive operation |
 | `core.state` | `core` | `{"state":"running"}` or halted/debug/unknown/custom |
 | `core.halt`, `core.resume`, `core.step` | `core` | `{}`; step executes one instruction |
 | `core.reset_classes` | `core` | Reset indices and descriptions |
@@ -110,8 +109,8 @@ register names are case-sensitive. Parameters are required unless marked optiona
 | `memory.spaces` | `core` | Space IDs, names, address ranges, address-unit sizes |
 | `memory.read` | `core`, `address`, `length`; optional `space`, `width` | `{"data":[0,1,2,...]}` |
 | `memory.write` | `core`, `address`, `data`; optional `space`, `width` | `{}` |
-| `registers.read` | `core`, `group`, `name` | `{"value":123}` |
-| `registers.write` | `core`, `group`, `name`, `value`: u32 | `{}` |
+| `registers.read` | `core`, `name`; optional `group` | `{"value":123}` |
+| `registers.write` | `core`, `name`, `value`: u32; optional `group` | `{}` |
 | `breakpoints.add` | `core`, `address`, `size`, `kind`: `instruction` or `read_write` | Session-local `{"id":1}` |
 | `breakpoints.arm` | Same as `breakpoints.add`; core must be running | Halts, installs/activates, resumes inside one worker command; returns `id`, `resume_accepted`, `timings_ms` |
 | `breakpoints.remove` | `id` | `{}` |
@@ -337,110 +336,7 @@ fake subprocesses. Physical flash programming with the vendor executable still
 requires bench validation.
 
 
-## Calling a function in SRAM
-
-`payload.call` performs one serialized, synchronous debugger-assisted function
-call on a selected attached core. It uploads code and a generated trampoline,
-uses a private stack/CSA pool, and captures results before restoring the saved
-register context. It does not reset the ECU or require a firmware mailbox.
-This is an experimental TC1.6/TC1.6.2 bench feature; hardware validation remains
-outstanding. TC1.8/TC4xx and arbitrary executable RAM mappings are not supported.
-
-```json
-{"jsonrpc":"2.0","id":1,"method":"payload.call","params":{
-  "core":0,
-  "address":"0x70100000",
-  "input":"0090",
-  "entry_offset":0,
-  "scratch":{"address":"0x70004000","length":4096},
-  "arguments":{"D4":123,"D5":456},
-  "result_registers":["D2"],
-  "timeout_ms":100,
-  "resume_after":true
-}}
-```
-
-`0090` is a minimal little-endian TriCore `RET` instruction, useful to exercise
-call/return; it does not calculate a result. Replace it with a compiled function
-linked for `address` (or position-independent code). No ELF relocation, runtime
-startup, initialized globals, or Rust/C runtime is supplied. Use the normal
-CALL/RET convention, not FCALL/FRET. The function must not enable interrupts,
-change the memory map/protection/debug configuration, or depend on OS services.
-Privilege and protection settings are inherited from the halted context.
-
-Reserve both memory areas in the firmware/linker layout before use. The server
-checks conservative address windows, not ownership or the exact chip's RAM sizes:
-
-| Core | Code window (global PSPR, end exclusive) | Scratch window (global DSPR, end exclusive) |
-|---|---|---|
-| 0 | `0x70100000..0x70104000` | `0x70000000..0x70030000` |
-| 1 | `0x60100000..0x60104000` | `0x60000000..0x60030000` |
-| 2 | `0x50100000..0x50104000` | `0x50000000..0x50030000` |
-
-Only cores 0..2 are initially accepted, and the core must exist and be selected
-in the session. The code address is 4-byte aligned, and the hex input contains
-whole 16-bit instructions. `entry_offset` is an even byte offset within that
-input. The payload, padding, 10-byte trampoline, and a 256-byte-aligned 256-byte
-trap table must all fit in the code window. Allow up to 524 extra bytes after
-input for alignment, trampoline, and trap table. Flash, LMU, and local aliases
-are rejected as upload addresses. Using PSPR avoids instruction-cache aliases;
-the trampoline starts with ISYNC, which does not itself invalidate I-cache.
-
-Scratch is 64-byte aligned, 4096..65536 bytes, and must fit wholly in the selected
-DSPR window. The selected target must actually provide the requested range.
-Its first 1024 bytes hold 16 private 64-byte CSAs, followed by a
-64-byte stack guard. The remaining space is a downward-growing stack, initially
-pointed to by A10 at the region's upper end. Code/scratch contents are overwritten
-and not restored. Simple checks reject overlap with the original PC, stack
-pointer, and current CSA pointers, but cannot establish ownership of every live
-allocation or linked context. Other cores/DMA must not use these reserved areas.
-
-Arguments accept D4..D7 and A4..A7, matching the basic register argument interface.
-No stack arguments or arbitrary register overrides are supported. A15 is reserved
-for the payload entry. Results may select 1..16 data/address registers; D2 is the
-usual integer return register. Upper-context registers are restored by RET, so
-select result registers according to your function's actual ABI.
-
-The operation:
-
-1. Resolves required MCD registers across register groups, halts the core, and
-   snapshots D0..D15, A0..A15, PCXI, FCX, LCX, BTV, PSW, ICR, and PC.
-2. Uploads and reads back code and scratch, installs a completion breakpoint,
-   masks ICR.IE, switches to private stack/CSA/trap state, and disables call-depth
-   counting for the temporary call.
-3. Executes `ISYNC; CALLI A15`. The payload's RET returns to a hardware breakpoint
-   on a `J +0` instruction. Private trap vectors also contain `J +0`, parking a
-   trapped payload until it is halted after timeout rather than executing the
-   application's trap handlers with a temporary context.
-4. Confirms completion PC, balanced context/stack, interrupt configuration, and
-   stack guard, then captures result registers.
-5. Removes the completion breakpoint and restores/readbacks every saved register
-   (only writable ICR fields are compared; pending interrupts can change).
-   Resumes only if the core was originally running **and** `resume_after` is true.
-   An originally halted core stays halted.
-
-`timeout_ms` is 1..10000 and covers execution polling, not total setup/restoration
-time. Configure `--worker-timeout-ms` to allow at least that deadline plus 10000 ms;
-the default 30000 covers all accepted payload deadlines. The HTTP client must
-allow sufficient time for the full call. A lost client response does not cancel
-execution and must not cause an automatic retry.
-
-On timeout, unexpected stop, or failed verification/restoration, the operation
-attempts to halt and returns `-32007`. `error.data` includes the phase, saved
-registers and their groups, stopped PC/trap class when available, halt confirmation,
-and cleanup failures. It does not automatically restore an uncertain execution
-context or resume the application. Preserve this error response for manual
-recovery. A failed MCD call can prevent halting, reported as `halted: false`. A worker
-crash or supervisor deadline instead produces the existing `-32004` session-loss
-error; the register snapshot may then be unavailable and target state is unknown.
-
-This restores the listed register context, not all system state. Watchdogs are
-neither disabled nor serviced. Other cores, peripherals, external watchdogs,
-and time continue according to the target's existing debug configuration. Payload
-writes outside reserved space are not undone. Traps/NMIs remain possible despite
-masking ordinary interrupts. Do not assume a host timeout prevents ECU reset.
-
-### Client-controlled debug sequences
+## Client-controlled debug sequences
 
 A client can serialize several calls that require decisions between replies.
 Generate a random 128-bit value, hex-encode it, and send it in the

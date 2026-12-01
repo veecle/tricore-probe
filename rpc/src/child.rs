@@ -212,9 +212,6 @@ fn attached(socket: &mut TcpStream, backend: &mut dyn Backend) -> anyhow::Result
                 Ok(()) => return Ok(false),
                 Err(error) => Err(RpcError::backend(error)),
             },
-            Command::Payload(ref p) => {
-                crate::payload::execute(backend, p).map_err(RpcError::backend)
-            }
             Command::Exclusive(ref p) => exclusive(backend, p).map_err(RpcError::backend),
             Command::ArmBreakpoint(p) => {
                 crate::backend::arm_breakpoint(backend, p).map_err(RpcError::backend)
